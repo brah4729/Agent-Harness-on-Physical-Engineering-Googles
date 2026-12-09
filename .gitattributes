@@ -1,0 +1,8 @@
+# Keep scripts and text LF so the Linux build never sees CRLF.
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf
+*.sh text eol=lf

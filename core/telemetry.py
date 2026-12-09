@@ -14,22 +14,6 @@ import tempfile
 import time
 from typing import Any
 
-FIELDS = (
-    "task_id",
-    "discipline",
-    "model_api",
-    "score",
-    "runtime_sec",
-    "tokens_in",
-    "tokens_out",
-    "est_cost_usd",
-    "blackboard_prunes",
-    "atms_stale_invalidations",
-    "qualitative_gate_catches",
-    "nogood_blocks",
-    "failure_tag",
-)
-
 
 def default_path() -> str:
     """Return a writable default path for ``trace_metrics.json``."""

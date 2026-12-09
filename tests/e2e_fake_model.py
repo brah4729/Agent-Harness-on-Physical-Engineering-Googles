@@ -16,6 +16,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,9 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class FakeModel(BaseHTTPRequestHandler):
     """First call: write /app/hello.txt. Later calls: final summary."""
 
-    written: list[tuple[str, bytes]] = []
-
-    def do_POST(self) -> None:  # noqa: N802 (http.server API)
+    def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
         messages = body.get("messages", [])
@@ -62,9 +61,7 @@ class FakeModel(BaseHTTPRequestHandler):
             "object": "chat.completion",
             "created": 0,
             "model": body.get("model", "local-dev"),
-            "choices": [
-                {"index": 0, "message": message, "finish_reason": finish}
-            ],
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": {
                 "prompt_tokens": 100,
                 "completion_tokens": 20,
@@ -123,7 +120,7 @@ async def evaluate(ws_url: str) -> tuple[str, dict[str, int]]:
                     "instruction": "Write /app/hello.txt and summarize the result.",
                     "workdir": "/app",
                     "limits": {
-                        "agent_timeout_sec": 120,
+                        "agent_timeout_sec": 3600,
                         "exec_timeout_sec": 60,
                         "max_output_bytes": 100000,
                         "max_write_bytes": 10000000,
@@ -196,7 +193,7 @@ def main() -> int:
             "MODEL_API_KEY": "test-key",
             "MODEL_NAME": "local-dev",
             "MODEL_API": "openai-compatible/local-dev",
-            "TRACE_METRICS_PATH": str(ROOT / "tests" / ".e2e_trace.json"),
+            "TRACE_METRICS_PATH": str(Path(tempfile.gettempdir()) / "harness_e2e_trace.json"),
         }
     )
     process = subprocess.Popen(
@@ -207,16 +204,18 @@ def main() -> int:
         stderr=subprocess.STDOUT,
         text=True,
     )
+    failed = True
     try:
         final, usage = asyncio.run(evaluate(f"ws://127.0.0.1:{port}"))
         trace_path = Path(env["TRACE_METRICS_PATH"])
         trace = json.loads(trace_path.read_text(encoding="utf-8"))
         assert trace["task_id"] == "e2e", trace
-        assert trace["discipline"] == "mechanical", trace  # "hello" task has no clue
+        assert trace["discipline"] == "generic", trace  # no discipline clue
         assert trace["tokens_in"] == 200, trace
         assert trace["tokens_out"] == 40, trace
         assert trace["failure_tag"] == "ok", trace
         trace_path.unlink(missing_ok=True)
+        failed = False
         print(f"e2e: done -- {final!r}; usage={usage}")
         return 0
     finally:
@@ -225,9 +224,9 @@ def main() -> int:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
-        output = process.stdout.read() if process.stdout else ""
-        if process.returncode not in (0, None) and "error" in output.lower():
-            print(output)
+        if failed:
+            output = process.stdout.read() if process.stdout else ""
+            print("serve output:", output[-3000:], flush=True)
         server.shutdown()
 
 

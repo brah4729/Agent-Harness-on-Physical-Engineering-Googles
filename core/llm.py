@@ -5,8 +5,8 @@ environment variables the evaluator injects (``MODEL_BASE_URL``/``OPENAI_BASE_UR
 ``MODEL_API_KEY``/``OPENAI_API_KEY``, ``MODEL_NAME``), retries transient
 failures with tenacity, and accumulates token/cost telemetry.
 
-The gateway can serve any of the eleven sponsored models through the OpenAI
-Chat Completions API, so one client covers all of them.
+The gateway serves the sponsored models through the OpenAI Chat Completions
+API, so one client covers all of them.
 """
 
 from __future__ import annotations
@@ -64,16 +64,12 @@ class LLMClient:
 
     def __init__(self, model: str | None = None) -> None:
         self.model = model or os.environ.get("MODEL_NAME", "local-dev")
-        self.base_url = os.environ.get("MODEL_BASE_URL") or os.environ.get(
-            "OPENAI_BASE_URL"
-        )
+        self.base_url = os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL")
         self.api_key = os.environ.get("MODEL_API_KEY") or os.environ.get(
             "OPENAI_API_KEY", "local-dev"
         )
         self.effort = os.environ.get("REASONING_EFFORT") or (
-            "max"
-            if any(name in self.model.lower() for name in MAX_EFFORT_MODELS)
-            else "high"
+            "max" if any(name in self.model.lower() for name in MAX_EFFORT_MODELS) else "high"
         )
         self.cache_mark = "claude" in self.model.lower()
         self.input_cost = float(os.environ.get("INPUT_USD_PER_MTOK", "0") or 0)
@@ -145,11 +141,7 @@ class LLMClient:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "none" if wrap_up else "auto"
         request = self._request(kwargs)
-        reply = (
-            await asyncio.wait_for(request, timeout)
-            if timeout is not None
-            else await request
-        )
+        reply = await asyncio.wait_for(request, timeout) if timeout is not None else await request
         self._record(reply)
         return reply
 

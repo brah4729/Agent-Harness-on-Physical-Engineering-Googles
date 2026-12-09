@@ -75,7 +75,7 @@ def _to_float(raw: Any) -> float | None:
 def _parse(value: Any, expected_unit: str | None) -> pint.Quantity:
     """Parse ``value`` as a pint quantity, attaching ``expected_unit`` if bare."""
     if isinstance(value, bool):
-        raise ValueError("a boolean is not a physical quantity")
+        raise TypeError("a boolean is not a physical quantity")
     if isinstance(value, (int, float)):
         return ureg.Quantity(value, expected_unit) if expected_unit else ureg.Quantity(value)
     text = str(value).strip()
@@ -119,17 +119,12 @@ def check_value(
                 return GateResult(
                     False,
                     str(value),
-                    message=(
-                        f"{name}: expected {expected_unit}, got "
-                        f"{quantity.units} ({exc})"
-                    ),
+                    message=(f"{name}: expected {expected_unit}, got {quantity.units} ({exc})"),
                 )
         display = float(quantity.magnitude)
         normalized = f"{display:g} {quantity.units}"
         if not math.isfinite(display):
-            return GateResult(
-                False, normalized, message=f"{name}: value is not finite"
-            )
+            return GateResult(False, normalized, message=f"{name}: value is not finite")
 
         low = _to_float(min_value)
         high = _to_float(max_value)

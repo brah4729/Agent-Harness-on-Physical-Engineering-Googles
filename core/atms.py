@@ -17,9 +17,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
-def stale_dependents(
-    params: Mapping[str, Any], changed: str
-) -> list[str]:
+def stale_dependents(params: Mapping[str, Any], changed: str) -> list[str]:
     """Return every key that transitively depends on ``changed``.
 
     Args:

@@ -1,8 +1,8 @@
-"""Dependency-free smoke tests for the scaffold.
+"""Local smoke tests for the scaffold.
 
-Run with ``uv run python tests/smoke.py``. Covers the symbolic modules, the
-telemetry writer, and a real WebSocket handshake against ``serve.py`` (without
-calling a model).
+Run with ``uv run python tests/smoke.py`` after installing dependencies. Covers
+the symbolic modules, the telemetry writer, log sanitization, and a real
+WebSocket handshake against ``serve.py`` (without calling a model).
 """
 
 from __future__ import annotations
@@ -20,11 +20,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from core.atms import mark_stale  # noqa: E402
-from core.blackboard import Blackboard  # noqa: E402
-from core.nogoods import NogoodStore  # noqa: E402
-from core.qualitative_gate import check_value  # noqa: E402
-from core.telemetry import Telemetry  # noqa: E402
+from core.atms import mark_stale
+from core.blackboard import Blackboard
+from core.nogoods import NogoodStore
+from core.qualitative_gate import check_value
+from core.telemetry import Telemetry
+from harness import call_log
 
 
 def test_blackboard_and_atms() -> None:
@@ -82,9 +83,7 @@ def test_nogoods(tmp: Path) -> None:
 
 def test_telemetry(tmp: Path) -> None:
     path = tmp / "trace_metrics.json"
-    telemetry = Telemetry(
-        "task-1", "mechanical", "google-cloud/test", path=str(path)
-    )
+    telemetry = Telemetry("task-1", "mechanical", "google-cloud/test", path=str(path))
     telemetry.bump("qualitative_gate_catches")
     telemetry.fill(tokens_in=1200, tokens_out=300, est_cost_usd=0.01)
     data = telemetry.finish("ok")
@@ -94,6 +93,18 @@ def test_telemetry(tmp: Path) -> None:
     assert stored["tokens_in"] == 1200
     assert stored["failure_tag"] == "ok"
     assert data["runtime_sec"] >= 0
+
+
+def test_call_log_hides_content() -> None:
+    call = {
+        "function": {
+            "name": "write_file",
+            "arguments": json.dumps({"path": "/app/report.md", "content": "secret task content"}),
+        }
+    }
+    logged = call_log(call)
+    assert "/app/report.md" in logged and "secret task content" not in logged
+    assert call_log({"function": {"name": "bash", "arguments": "{}"}}) == "bash"
 
 
 def free_port() -> int:
@@ -114,7 +125,7 @@ async def websocket_handshake(tmp: Path) -> None:
             "MODEL_NAME": "local-dev",
         }
     )
-    process = subprocess.Popen(
+    process = subprocess.Popen(  # noqa: ASYNC220 -- test-only subprocess
         [sys.executable, str(ROOT / "serve.py")],
         cwd=ROOT,
         env=env,
@@ -127,9 +138,7 @@ async def websocket_handshake(tmp: Path) -> None:
     try:
         while time.time() < deadline:
             try:
-                connection = await websockets.connect(
-                    f"ws://127.0.0.1:{port}", open_timeout=1
-                )
+                connection = await websockets.connect(f"ws://127.0.0.1:{port}", open_timeout=1)
                 break
             except OSError:
                 await asyncio.sleep(0.1)
@@ -159,6 +168,7 @@ def main() -> int:
         test_qualitative_gate()
         test_nogoods(tmp)
         test_telemetry(tmp)
+        test_call_log_hides_content()
         asyncio.run(websocket_handshake(tmp))
     print("smoke: all checks passed")
     return 0

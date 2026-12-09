@@ -112,7 +112,7 @@ class Blackboard(BaseModel):
         os.replace(tmp, path)
 
     @classmethod
-    def load(cls, path: str = "blackboard.json") -> "Blackboard":
+    def load(cls, path: str = "blackboard.json") -> Blackboard:
         """Load a blackboard from JSON, or return an empty one if missing."""
         try:
             with open(path, encoding="utf-8") as handle:

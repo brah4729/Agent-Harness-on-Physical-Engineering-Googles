@@ -7,7 +7,6 @@ client. All task work happens in ``harness.solve``.
 """
 
 import taskbridge
-
 from harness import solve
 
 if __name__ == "__main__":

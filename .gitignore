@@ -10,6 +10,9 @@ wheels/
 .venv
 .venv*/
 
+# Tool caches
+.ruff_cache/
+
 # Local secrets and run outputs
 .env
 .env.*

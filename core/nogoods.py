@@ -117,9 +117,7 @@ class NogoodStore:
         if not self.entries:
             return ""
         self.blocks += 1
-        lines = [
-            "Known deterministic failures from earlier attempts (do not repeat):"
-        ]
+        lines = ["Known deterministic failures from earlier attempts (do not repeat):"]
         for entry in self.entries[-limit:]:
             where = f" [{entry['key']}]" if entry.get("key") else ""
             lines.append(f"- ({entry['kind']}){where} {entry['detail']}")

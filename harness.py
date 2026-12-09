@@ -20,14 +20,13 @@ import contextlib
 import json
 import os
 import re
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import openai
-import taskbridge
 
+import taskbridge
 from core import atms
 from core.blackboard import Blackboard
 from core.llm import LLMClient
@@ -64,7 +63,7 @@ RETRY_WAITS = (5, 15, 30, 60, 120)
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)",
-    re.I,
+    re.IGNORECASE,
 )
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 MAX_NUDGES = 3  # empty or cut-off replies get a "continue" before we stop
@@ -72,10 +71,11 @@ MAX_NUDGES = 3  # empty or cut-off replies get a "continue" before we stop
 PLAYBOOKS = Path(__file__).resolve().parent / "playbooks"
 
 BASE_SYSTEM = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
-act inside it, and bash starts in {workdir}. Read the task and the files it points to before you start. Compute with \
-code, not by hand. Write each deliverable exactly where and in the format the task asks, then open it again to check \
-it. When you are done, reply without calling a tool: a short summary of each deliverable, where it is, and the key \
-results."""
+act inside it, and bash starts in {workdir}. Start by listing {workdir} and reading the full instruction and the files \
+it points to. Compute with code, not by hand, and work in small verified steps. Write an initial deliverable early, \
+then refine it; always leave a valid file on disk. Match the exact deliverable paths, filenames, and formats the task \
+asks for, and reopen each file after writing. When you are done, reply without calling a tool: a short summary of each \
+deliverable, where it is, and the key results."""
 
 DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
     "mechanical": (
@@ -181,6 +181,8 @@ class Context:
     nogoods: NogoodStore
     telemetry: Telemetry
     stale_invalidations: int = 0
+    mcp_clients: dict[str, Any] = field(default_factory=dict)
+    mcp_ready: set[str] = field(default_factory=set)
 
 
 def tool(
@@ -197,9 +199,7 @@ def tool(
             "description": description,
             "parameters": {
                 "type": "object",
-                "properties": {
-                    key: {"type": value} for key, value in properties.items()
-                },
+                "properties": {key: {"type": value} for key, value in properties.items()},
                 "required": required if required is not None else list(properties),
             },
         },
@@ -221,8 +221,47 @@ BASE_TOOLS = [
 ]
 
 
-def build_tools() -> list[dict[str, Any]]:
-    """Return the base tools plus any tools unlocked by ablation flags."""
+def mcp_servers(session: Any) -> dict[str, str]:
+    """Return the task's MCP app servers as ``name -> URL``."""
+    found: dict[str, str] = {}
+    for server in getattr(session, "mcp_servers", None) or []:
+        if not isinstance(server, dict):
+            continue
+        name, url = server.get("name"), server.get("url")
+        if isinstance(name, str) and isinstance(url, str) and name and url:
+            found[name] = url
+    return found
+
+
+def call_log(call: dict[str, Any]) -> str:
+    """Summarize a tool call without copying task or file content to the log."""
+    fn = call.get("function")
+    if not isinstance(fn, dict):
+        return "?"
+    name = str(fn.get("name") or "?")
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except (TypeError, ValueError):
+        return name
+    if not isinstance(args, dict):
+        return name
+    if name == "read_file":
+        return f"{name} {args.get('path', '')}"
+    if name == "write_file":
+        return f"{name} {args.get('path', '')} ({len(str(args.get('content', '')))} chars)"
+    if name == "blackboard":
+        return f"{name} {args.get('action', '')} {args.get('key', '')}"
+    if name == "check_value":
+        return f"{name} {args.get('name', '')} {args.get('expected_unit', '')}"
+    if name == "mcp_list":
+        return f"{name} {args.get('server', '')}"
+    if name == "mcp_call":
+        return f"{name} {args.get('server', '')}/{args.get('tool', '')}"
+    return name
+
+
+def build_tools(session: Any = None) -> list[dict[str, Any]]:
+    """Return the base tools plus flags and MCP tools for this task."""
     tools = list(BASE_TOOLS)
     if FLAGS["ENABLE_BLACKBOARD"]:
         tools.append(
@@ -261,6 +300,26 @@ def build_tools() -> list[dict[str, Any]]:
                 required=["value"],
             )
         )
+    if session is not None and mcp_servers(session):
+        tools.extend(
+            [
+                tool(
+                    "mcp_list",
+                    "List tools exposed by a task app (MCP) server. Pass query=... "
+                    "to filter and get input schemas; without a query only names and "
+                    "short descriptions are returned (default 5, max 10).",
+                    {"server": "string", "query": "string", "limit": "number"},
+                    required=[],
+                ),
+                tool(
+                    "mcp_call",
+                    "Call one tool on a task app (MCP) server. arguments is a JSON "
+                    'object string, e.g. \'{"path": "/app/report.docx"}\'.',
+                    {"server": "string", "tool": "string", "arguments": "string"},
+                    required=["tool"],
+                ),
+            ]
+        )
     return tools
 
 
@@ -272,6 +331,17 @@ def build_system(
 ) -> str:
     """Compose the system prompt from the base rules and enabled layers."""
     parts = [BASE_SYSTEM.format(workdir=session.workdir)]
+    servers = mcp_servers(session)
+    if servers:
+        names = ", ".join(sorted(servers))
+        parts.append(
+            "## Task app servers (MCP)\n"
+            f"The task provides app server(s): {names}. These are the only way to "
+            "read or write documents, spreadsheets, email, and CAD files. Use "
+            "mcp_list (optionally with a query) to discover tool names and input "
+            "schemas, then mcp_call with the tool name and a JSON object in "
+            "`arguments`. Do not guess tool names or arguments."
+        )
     if FLAGS["ENABLE_CBR"]:
         playbook = load_playbook(discipline)
         if playbook:
@@ -287,8 +357,7 @@ def build_system(
             "Record every verified numeric parameter with the blackboard tool, "
             "including its source file, revision, and depends_on keys. Read the "
             "slice before writing a deliverable; prefer fresh parameters over "
-            "stale or superseded ones.\n\n"
-            + json.dumps(blackboard.slice(), indent=2, default=str)
+            "stale or superseded ones.\n\n" + json.dumps(blackboard.slice(), indent=2, default=str)
         )
     if FLAGS["ENABLE_ATMS"]:
         parts.append(
@@ -324,9 +393,7 @@ def _blackboard_tool(ctx: Context, args: dict[str, Any]) -> str:
         if not key:
             return "error: action=set requires key"
         depends_on = [
-            item.strip()
-            for item in str(args.get("depends_on") or "").split(",")
-            if item.strip()
+            item.strip() for item in str(args.get("depends_on") or "").split(",") if item.strip()
         ]
         previous = board.get_param(key)
         board.set_param(
@@ -339,9 +406,8 @@ def _blackboard_tool(ctx: Context, args: dict[str, Any]) -> str:
         )
         stale: list[str] = []
         if FLAGS["ENABLE_ATMS"] and previous is not None:
-            changed = (
-                previous.revision != args.get("revision")
-                or previous.source_file != args.get("source_file")
+            changed = previous.revision != args.get("revision") or previous.source_file != args.get(
+                "source_file"
             )
             if changed:
                 stale = atms.mark_stale(board.params, key)
@@ -394,6 +460,97 @@ def _gate_tool(ctx: Context, args: dict[str, Any]) -> str:
     return json.dumps(result.as_dict())
 
 
+def _limit(raw: Any, default: int = 5, cap: int = 10) -> int:
+    """Clamp a tool's ``limit`` argument to a small, useful range."""
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return min(value, cap) if value > 0 else default
+
+
+def _server_choice(session: Any, requested: Any) -> tuple[str, str]:
+    """Resolve an MCP server name (defaulting when there is only one)."""
+    servers = mcp_servers(session)
+    if not servers:
+        raise ValueError("this task has no MCP app servers")
+    name = str(requested or "").strip()
+    if not name:
+        if len(servers) == 1:
+            name = next(iter(servers))
+        else:
+            raise ValueError("choose a server: " + ", ".join(sorted(servers)))
+    if name not in servers:
+        raise ValueError(f"no MCP server named {name}; choose: " + ", ".join(sorted(servers)))
+    return name, servers[name]
+
+
+async def _mcp_client(session: Any, ctx: Context, requested: Any) -> tuple[str, Any]:
+    """Return an initialized MCP client for one task app server."""
+    name, url = _server_choice(session, requested)
+    client = ctx.mcp_clients.get(name)
+    if client is None:
+        client = taskbridge.MCPClient(session, url, client="ple-symbolic")
+        ctx.mcp_clients[name] = client
+    if name not in ctx.mcp_ready:
+        await client.initialize()
+        ctx.mcp_ready.add(name)
+    return name, client
+
+
+async def _mcp_list(session: Any, ctx: Context, args: dict[str, Any]) -> str:
+    """Discover MCP tools without dumping a huge catalog into context."""
+    name, client = await _mcp_client(session, ctx, args.get("server"))
+    tools = await client.list_tools()
+    query = str(args.get("query") or "").strip().lower()
+    limit = _limit(args.get("limit"))
+    matched = [
+        item
+        for item in tools
+        if not query or query in (item["name"] + " " + item["description"]).lower()
+    ]
+    if query:
+        listing = [
+            {
+                "name": item["name"],
+                "description": item["description"][:400],
+                "input_schema": item["inputSchema"],
+            }
+            for item in matched[:limit]
+        ]
+    else:
+        listing = [
+            {"name": item["name"], "description": item["description"][:200]}
+            for item in matched[:limit]
+        ]
+    payload: dict[str, Any] = {
+        "server": name,
+        "total": len(tools),
+        "matched": len(matched),
+        "tools": listing,
+    }
+    if not query and len(tools) > limit:
+        payload["hint"] = "pass query=... to filter and get input schemas"
+    return clip(json.dumps(payload, ensure_ascii=False), ctx)
+
+
+async def _mcp_call(session: Any, ctx: Context, args: dict[str, Any]) -> str:
+    """Invoke one MCP tool with a JSON object of arguments."""
+    _, client = await _mcp_client(session, ctx, args.get("server"))
+    tool_name = str(args.get("tool") or "").strip()
+    if not tool_name:
+        return "error: mcp_call requires tool"
+    raw = args.get("arguments") or "{}"
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(parsed, dict):
+            raise TypeError("arguments must be a JSON object")
+    except (TypeError, ValueError) as exc:
+        return f"error: mcp_call arguments are not a JSON object ({exc})"
+    result = await client.call_tool(tool_name, parsed)
+    return clip(json.dumps(result, ensure_ascii=False, default=str), ctx)
+
+
 def clip(text: str, ctx: Context) -> str:
     """Trim a long tool result in the middle and count a blackboard prune."""
     if len(text) <= RESULT_CHARS:
@@ -401,10 +558,7 @@ def clip(text: str, ctx: Context) -> str:
     if FLAGS["ENABLE_BLACKBOARD"]:
         ctx.telemetry.bump("blackboard_prunes")
     half = RESULT_CHARS // 2
-    return (
-        f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
-        f" ...]\n{text[-half:]}"
-    )
+    return f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut ...]\n{text[-half:]}"
 
 
 async def run_tool(session: Any, fn: dict[str, Any], ctx: Context) -> str:
@@ -417,10 +571,7 @@ async def run_tool(session: Any, fn: dict[str, Any], ctx: Context) -> str:
         fn["arguments"] = json.dumps(args, allow_nan=False)
     except (TypeError, ValueError) as exc:
         fn["arguments"] = "{}"
-        return (
-            f"error: the arguments are not a JSON object ({exc}); send the call"
-            " again"
-        )
+        return f"error: the arguments are not a JSON object ({exc}); send the call again"
     try:
         if name == "bash":
             result = await session.exec(args["command"])
@@ -439,8 +590,12 @@ async def run_tool(session: Any, fn: dict[str, Any], ctx: Context) -> str:
             return _blackboard_tool(ctx, args)
         if name == "check_value":
             return _gate_tool(ctx, args)
+        if name == "mcp_list":
+            return await _mcp_list(session, ctx, args)
+        if name == "mcp_call":
+            return await _mcp_call(session, ctx, args)
         return f"error: there is no tool named {name}"
-    except (taskbridge.TaskError, KeyError, ValueError) as exc:
+    except (taskbridge.TaskError, taskbridge.MCPError, KeyError, ValueError) as exc:
         return f"error: {type(exc).__name__}: {exc}"
 
 
@@ -456,16 +611,12 @@ async def recover(
     if status == 400 and CONTEXT_FULL.search(str(exc)):
         return await shorten(session, messages)
     wait = next(waits, None)
-    if wait is None or not (
-        status is None or status in (408, 409, 429) or status >= 500
-    ):
+    if wait is None or not (status is None or status in (408, 409, 429) or status >= 500):
         return False
     left = session.time_left()
     if left is not None and left > until:
         wait = min(wait, left - until)
-    await session.log(
-        f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
-    )
+    await session.log(f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s")
     await asyncio.sleep(wait)
     return True
 
@@ -496,7 +647,7 @@ async def _loop(
     ctx: Context,
 ) -> str:
     """Run the tool-calling loop until the model answers without tools."""
-    tools = build_tools()
+    tools = build_tools(session)
     nudges, head, waits = 0, "", iter(RETRY_WAITS)
     while True:
         left = session.time_left()
@@ -510,7 +661,7 @@ async def _loop(
                 wrap_up=wrap_up,
                 timeout=None if left is None or wrap_up else left - WRAP_UP_SEC,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             continue
         except openai.APIError as exc:
             if await recover(session, messages, exc, waits, WRAP_UP_SEC):
@@ -553,18 +704,11 @@ async def _loop(
         nudges, head = 0, ""
         messages.append(turn)
         for call in turn["tool_calls"]:
-            await session.log(
-                f"{call['function']['name']} "
-                f"{call['function']['arguments'][:200]}"
-            )
+            await session.log(call_log(call))
             content = await run_tool(session, call["function"], ctx)
-            messages.append(
-                {"role": "tool", "tool_call_id": call["id"], "content": content}
-            )
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
         if left is not None:
-            messages[-1]["content"] += (
-                f"\n[{int(session.time_left() // 60)} minutes left]"
-            )
+            messages[-1]["content"] += f"\n[{int(session.time_left() // 60)} minutes left]"
 
 
 async def solve(session: Any) -> str:
@@ -589,7 +733,6 @@ async def solve(session: Any) -> str:
         {"role": "user", "content": session.instruction},
     ]
     failure = "unknown"
-    started = time.monotonic()
     try:
         answer = await _loop(session, messages, llm, ctx)
         left = session.time_left()
@@ -606,12 +749,9 @@ async def solve(session: Any) -> str:
             tokens_in=llm.usage.tokens_in,
             tokens_out=llm.usage.tokens_out,
             est_cost_usd=round(llm.usage.est_cost_usd, 6),
-            blackboard_prunes=telemetry.data["blackboard_prunes"],
             atms_stale_invalidations=ctx.stale_invalidations,
-            qualitative_gate_catches=telemetry.data["qualitative_gate_catches"],
             nogood_blocks=nogoods.blocks if FLAGS["ENABLE_NOGOODS"] else 0,
         )
-        telemetry.data["runtime_sec"] = round(time.monotonic() - started, 3)
         telemetry.finish(failure)
         with contextlib.suppress(Exception):
             await session.log(telemetry.log_line())
