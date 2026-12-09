@@ -1,9 +1,10 @@
 # CONTEXT.md — handoff for the next agent
 
-Last updated: 2026-12-09
-Status: **scaffold complete; MCP discovery/call is implemented and tested against
-a fake server.** The baseline dev-set run, real task-container MCP test, and
-competition artifacts have not started.
+Last updated: 2026-12-10
+Status: **scaffold + MCP + long-run safeguards implemented; local fake-model
+suite passes. The hardening changes are uncommitted.** The baseline dev-set run,
+real task-container MCP test, official `kit check`, and competition artifacts
+still have not started.
 
 Read `Agents/AGENTS.md`, `Agents/PLE.md`, and `Agents/COMPTETION.md` first.
 `Agents/PLE.md` is the current, authoritative competition workflow (it is newer
@@ -24,30 +25,77 @@ evaluator's task container over the protocol bridge.
 |---|---|
 | `taskbridge.py` | **Vendored verbatim** from `google-research/ple/sample_submissions/taskbridge.py` (Apache-2.0). Implements the WebSocket server, request/result correlation, cancellation, file transfer chunks, the local relay, and the MCP client. Keep it in sync with upstream; do not edit casually. |
 | `serve.py` | Thin entrypoint: `taskbridge.run(harness.solve)`. |
-| `harness.py` | Working baseline loop (`bash`, `read_file`, `write_file`), context-full shortening, retries, wrap-up, usage reporting, telemetry, and MCP meta-tools when the task advertises app servers. |
-| `core/llm.py` | `LLMClient` over `openai.AsyncOpenAI`; reads `MODEL_*`/`OPENAI_*`, tenacity retries, token/cost accounting, Claude prompt-cache markers. |
-| `core/blackboard.py` | Pydantic `Blackboard` with params, provenance fields, clashes, deliverables, compact slice, save/load. |
+| `harness.py` | Baseline loop (`bash`, `read_file`, `write_file`), static system prompt, append-only state snapshots, proactive checkpoints, watchdog wiring, finish gate, retries, wrap-up, usage reporting, and MCP meta-tools. |
+| `core/llm.py` | `LLMClient` over `openai.AsyncOpenAI`; reads `MODEL_*`/`OPENAI_*`, tenacity retries, token/cost accounting, Claude prompt-cache markers (with optional cacheable-prefix limit for temporary prompts). |
+| `core/blackboard.py` | Pydantic `Blackboard`: params, provenance, clashes, deliverables, and a file ledger (`status/revision/note/reads/writes/size/turn`). |
 | `core/atms.py` | Deterministic transitive dependency walk -> mark dependents `STALE`. |
 | `core/qualitative_gate.py` | `pint` unit/dimensional check + generous SI order-of-magnitude bounds. Zero model tokens. |
-| `core/nogoods.py` | Append-only, deduplicated `nogoods.json`; refuses fuzzy reasons. |
-| `core/telemetry.py` | Writes `trace_metrics.json` with the AGENTS.md fields; logs a one-line `TRACE_METRICS {...}` record. |
-| `playbooks/*.md` | Advisory checklists for mechanical, electrical, civil, structural, generic. Loaded at Step 0 by keyword discipline detection when `ENABLE_CBR=1`. |
-| `tests/smoke.py` | Unit tests for blackboard/ATMS, gate, nogoods, telemetry + real WebSocket handshake against `serve.py`. |
-| `tests/e2e_fake_model.py` | Full fake-model + fake-evaluator run: model calls `write_file`, harness emits the request, evaluator replies, harness sends `done`, usage reported, telemetry checked. |
-| `tests/e2e_mcp.py` | Full fake-model + fake-evaluator + fake-MCP run: model calls `mcp_list`, then `mcp_call`; evaluator answers `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`. |
+| `core/nogoods.py` | Append-only, deduplicated deterministic failure store; repeated failing bash commands are recorded without persisting raw command text. |
+| `core/compaction.py` | Token estimator, checkpoint message builder, and role-alternation-safe history compaction. |
+| `core/watchdog.py` | Zero-LLM-call counters for repeated bash failures, repeated reads, no-write gaps, and time milestones. |
+| `core/paths.py` | Task-scoped writable state paths under `HARNESS_STATE_DIR` or `$HOME`. |
+| `core/telemetry.py` | Writes `trace_metrics.json` with the AGENTS.md fields plus checkpoint/watchdog/gate counters. |
+| `playbooks/*.md` | Advisory checklists for mechanical, electrical, civil, structural, generic. Loaded into the static prompt when `ENABLE_CBR=1`. |
+| `tests/smoke.py` | Unit coverage for blackboard/ledger/ATMS, gate, nogoods, watchdog, compaction, cache markers, state saves, telemetry + real WebSocket handshake. |
+| `tests/e2e_fake_model.py` | Fake model + evaluator: `write_file`, `done`, usage, telemetry. |
+| `tests/e2e_mcp.py` | Fake model + evaluator + MCP server: discovery and `tools/call`. |
+| `tests/e2e_safeguards.py` | Fake model/evaluator: ledger, state block, premature finish -> gate bounce -> write -> verified finish. |
+| `tests/e2e_checkpoint.py` | Fake model/evaluator: scheduled flush and compaction, then final answer from compacted history. |
+
+### Long-run safeguards
+
+These are core behavior, not separate ablation flags; the file ledger and finish
+gate activate with the blackboard layer:
+
+- **Static prompt:** `build_system()` composes `BASE_SYSTEM`, MCP instructions,
+  and the optional CBR playbook once. It never embeds blackboard, ledger, nogood,
+  or watchdog state. `BASE_SYSTEM` and the playbook bytes stay unchanged.
+- **State snapshots:** after each tool turn the harness appends a compact
+  `<harness_state>` block to the latest tool result. A snapshot is frozen when
+  created and is not rewritten outside the emergency full-context shortening
+  path; the latest snapshot is authoritative. The default max is 3,000
+  characters (`STATE_MAX_CHARS`).
+- **Proactive checkpoint:** after at least 6 turns, trigger at ~70k reported
+  input tokens (`CHECKPOINT_INPUT_TOKENS`) or 20 turns (`CHECKPOINT_TURNS`).
+  Flush unrecorded facts first (up to 3 calls), replace older raw tool turns with
+  one checkpoint, keep the last 4 tool turns, and fold the checkpoint into the
+  original task user message to preserve role alternation. If history does not
+  shrink, defer. Emergency context-full shortening remains as a fallback.
+- **File ledger:** `read_file`/`write_file` auto-update the ledger; normalized
+  paths share one row. `blackboard action=file` records
+  `path/status/revision/note` (use `status=inspected` for a bash/MCP read);
+  `action=files` filters the ledger.
+- **Watchdog:** identical failing bash command twice -> deterministic
+  `command_failure` nogood when `ENABLE_NOGOODS=1`; repeated reads at 3x;
+  no-write nudges at 15 min/8 turns and after write gaps; 25/50/75% milestones.
+  Successful writes, registered deliverables, and write-like MCP calls count as
+  progress.
+- **Finish gate:** with the blackboard enabled, `done` is blocked on stale
+  parameters, open clashes, or missing/empty/non-regular registered
+  deliverables. Up to 2 bounces (`MAX_DONE_BOUNCES`); bypassed in the last 6
+  minutes. `blackboard action=resolve` and `action=drop` clear gate conditions.
+- **Best-effort state:** the serve bundle is read-only. `Blackboard.save()` and
+  `NogoodStore._save()` swallow `OSError` and write under `HARNESS_STATE_DIR` or
+  `$HOME` when possible.
 
 ### Ablation flags (default all off = baseline)
 
 `ENABLE_BLACKBOARD`, `ENABLE_QUAL_GATE`, `ENABLE_ATMS`, `ENABLE_NOGOODS`,
 `ENABLE_CBR` — parsed as `1/true/yes/on` by `harness.env_flag`.
 
-What each currently does:
+What each does now:
 
-- **BLACKBOARD**: adds a `blackboard` tool (`set/get/list/clash/deliverable/invalidate`) and includes the compact slice in the system prompt. Long tool results are middle-clipped at 20k chars and counted in `blackboard_prunes`.
-- **ATMS**: when `blackboard set` replaces a key with a different `source_file` or `revision`, marks transitive dependents stale; `blackboard invalidate` does it explicitly.
-- **QUAL_GATE**: adds a `check_value` tool; failures increment `qualitative_gate_catches`.
-- **NOGOODS**: injects stored deterministic failures into the prompt. Nothing currently populates the store automatically.
-- **CBR**: loads `playbooks/<discipline>.md` into the system prompt.
+- **BLACKBOARD**: adds the blackboard tool (`set/get/list/files/file/clash/
+  resolve/deliverable/drop/invalidate`), file ledger, blackboard fields in the
+  always-on state snapshots, and the finish gate.
+- **ATMS**: when `blackboard set` replaces a key with a different `source_file`
+  or `revision`, marks transitive dependents stale; `invalidate` does it
+  explicitly.
+- **QUAL_GATE**: adds a `check_value` tool; failures increment
+  `qualitative_gate_catches`.
+- **NOGOODS**: records repeated failing bash commands (hashed key, no raw
+  command) and renders stored deterministic failures in the state snapshot.
+- **CBR**: loads `playbooks/<discipline>.md` into the static system prompt.
 
 MCP is **not** an ablation flag. It is always exposed when the task's
 `mcp_servers` list is non-empty, because app servers are often the only way to
@@ -107,20 +155,32 @@ uv sync
 uv run python tests/smoke.py
 uv run python tests/e2e_fake_model.py
 uv run python tests/e2e_mcp.py
+uv run python tests/e2e_safeguards.py
+uv run python tests/e2e_checkpoint.py
 
 # taskbridge.py is excluded in pyproject.toml because it is vendored verbatim.
 uvx ruff@0.17.6 check .
 uvx ruff@0.17.6 format --check .
 ```
 
-Current results (2026-12-09):
+Current results (2026-12-10, local Windows host):
 
-- `smoke.py`: all checks passed.
-- `e2e_fake_model.py`: 2 model calls, `write_file` round trip, `done`,
-  `200` input / `40` output tokens.
-- `e2e_mcp.py`: 3 model calls, four MCP methods exercised, `done` with the
-  secret word; `300` input / `60` output tokens.
 - `ruff check` and `ruff format --check`: pass.
+- `smoke.py`: all checks passed, including ledger, watchdog/nogood integration,
+  finish gate, compaction, static prompt, cache-marker limit, safe saves, and
+  WebSocket handshake.
+- `e2e_fake_model.py`: 2 model calls; `write_file` round trip; `done`; 200 input
+  / 40 output tokens.
+- `e2e_mcp.py`: 3 model calls; all four MCP methods exercised; `done` with the
+  secret word; 300 input / 60 output tokens.
+- `e2e_safeguards.py`: 4 calls; one finish-gate bounce; final file verified;
+  trace `done_gate_bounces=1`, `finish_verified=true`, `files_tracked=1`,
+  `state_chars=392`.
+- `e2e_checkpoint.py`: 8 calls; one checkpoint; trace `checkpoints=1`,
+  `checkpoint_tokens_saved=335`, `finish_verified=true`. The fake prompts are
+  tiny, so this exercises the turn trigger, not the 70k-token trigger.
+- `cache_read_tokens=0` locally; fake e2e runs cannot prove real cache or cost
+  improvement.
 
 Submission validation (from a clone of `google-research/ple`):
 
@@ -132,8 +192,8 @@ uv run python -m kit artifacts ../harness
 
 **Not yet run:** `kit check`, `eval/run.py`, and artifact validation. This dev
 machine is Windows with no Docker, and the kit imports Linux-only `fcntl`.
-`submission.yaml` itself was parsed successfully with the official
-`kit.spec` validator.
+WSL Kali was checked and also has no Docker. `submission.yaml` itself was parsed
+successfully with the official `kit.spec` validator.
 
 ## 6. What `Agents/PLE.md` adds
 
@@ -157,14 +217,15 @@ machine is Windows with no Docker, and the kit imports Linux-only `fcntl`.
 - Dev-set details and troubleshooting are in `PLE.md` Sections 7–8; use
   `eval/run.py --tasks <id>` for one task and `--regrade` to avoid rerunning
   trials.
-- High-scoring behavior is now in `BASE_SYSTEM`: list the workdir, read the full
+- High-scoring behavior is in `BASE_SYSTEM`: list the workdir, read the full
   instruction/files, work in small verified steps, write an initial deliverable
   early, refine it, match exact paths/formats, reopen files, and finish with a
   concise summary.
 - PLE.md says never log or retain copies of task content. The harness logs only
   tool names and non-content metadata (paths, sizes, blackboard keys, MCP
-  server/tool names), not file contents or argument bodies; review that if a
-  stricter interpretation is needed before submitting.
+  server/tool names), not file contents or argument bodies. Repeated-bash
+  nogoods use a hash, and watchdog alerts show the command only to the model in
+  the state block, not in evaluator logs.
 
 ## 7. Prioritized next steps
 
@@ -179,20 +240,16 @@ machine is Windows with no Docker, and the kit imports Linux-only `fcntl`.
    spreadsheet, email, or CAD app server. Verify discovery with a keyword,
    schemas, `tools/call` arguments, session reuse, error text, and behavior on a
    catalog with hundreds of tools.
-3. **Wire the blackboard into the loop.** Today the model must choose to use
-   the tool. A stronger version extracts facts from raw tool/MCP output and
-   prunes the raw dump once recorded. Keep the slice compact; do not let
-   bookkeeping inflate context.
-4. **Populate nogoods only from deterministic failures.** Hook IFC clashes,
-   code-table violations, schema failures, and solver divergence. Never record
-   fuzzy warnings or self-reflection (`core/nogoods.py` enforces this).
-5. **Integrate the qualitative gate.** Consider running `check_value` before a
-   `blackboard set` commits a numeric value, rather than relying on the model
-   to call the tool. Preserve the rule that gate failures are soft warnings.
-6. **Ablations + cross-model + scaling sweep.** Follow `Agents/COMPTETION.md`
+3. **Measure the checkpoint/cache claim.** Run a long task and confirm actual
+   provider `prompt_tokens`, `cache_read_tokens`, and cost; the local fake runs
+   only exercise the turn trigger and do not prove cache savings.
+4. **Exercise watchdog/gate over hours.** Verify no-write and milestone nudges on
+   a six-hour task, and confirm the finish gate does not deadlock on stale
+   parameters or unresolved clashes.
+5. **Ablations + cross-model + scaling sweep.** Follow `Agents/COMPTETION.md`
    Section 4. At least two model families are required for Stage 1. Keep a
    negative-results log.
-7. **Artifacts, figures, writeup.** Run the dev set, validate and commit
+6. **Artifacts, figures, writeup.** Run the dev set, validate and commit
    `artifacts/` with the harness, then generate Figure 1 (architecture), Figure
    2 (score vs. cost), Figure 3 (failure breakdown), and the ≤ 2,000-word
    writeup with the commit SHA.
@@ -205,21 +262,39 @@ machine is Windows with no Docker, and the kit imports Linux-only `fcntl`.
 - `requirements.txt` pins direct deps only: openai 3.26.1, websockets 15.0.1,
   pydantic 2.14.4, pint 0.26.2, tenacity 9.2.1. The build resolves transitives.
 - `WRAP_UP_SEC = 240` means any task with under four minutes left goes straight
-  to "answer now". PLE tasks are six hours, so this is fine; the fake e2e tests
-  set `agent_timeout_sec` to 3600 for that reason.
+  to "answer now". The finish gate adds 120 s of headroom before that, so it is
+  bypassed in the last six minutes. PLE tasks are six hours; the fake e2e tests
+  set `agent_timeout_sec` to 3600.
 - Telemetry `score` is `null` at runtime; graders fill it. `failure_tag` is
   `ok`, `timeout`, `cancelled`, or an exception class name.
 - The serve container's `/opt/harness` is read-only. Default telemetry path is
-  `$HOME/trace_metrics.json`; `TRACE_METRICS_PATH` overrides it.
+  `$HOME/trace_metrics.json`; `TRACE_METRICS_PATH` overrides it. Blackboard and
+  nogood files use task-scoped names under `HARNESS_STATE_DIR` or `$HOME`.
+- State snapshots are attached to the latest tool result rather than being a
+  separate user message. They are frozen once created; old snapshots are never
+  rewritten, so they do not invalidate the stable prompt prefix.
+- The checkpoint is merged into the original task user message rather than
+  stacked; this preserves role alternation and prevents old summaries from
+  accumulating.
+- The finish gate is gated by `ENABLE_BLACKBOARD` because deliverables and
+  stale/clash checks live on the blackboard. Baseline runs do not pay for it.
 - No `.env`, no hardcoded keys or external endpoints were added.
 
-## 9. Git state
+## 9. Git and release state
 
-At handoff: branch `prod`, commit `ed6bb26` ("inital commit making the base")
-contains the scaffold. The working tree also contains the scaffold's formatting,
-docs, MCP support, and tests; these are **uncommitted**. The user controls
-commits/pushes. Do not commit or push without being asked.
-
-`Agents/COMPLTED.MD` is the completion log (the filename is as provided).
-`Agents/COMPTETION.md` is the competition brief (also as provided).
-`Agents/PLE.md` is the newer build/check guide provided by the participant.
+- Branch `prod`, HEAD `6f0e6f3` ("base build is done and memory optimize").
+- Local annotated tag `v0.1.0` exists. Its peeled commit is `6f0e6f3`, and
+  `origin` has the same tag at that commit. The tag annotation is
+  "PLE harness scaffold with MCP app-server support."
+- The hardening work is **uncommitted** in the working tree. Modified:
+  `core/blackboard.py`, `core/llm.py`, `core/nogoods.py`, `core/telemetry.py`,
+  `harness.py`, `tests/smoke.py`. Untracked: `core/compaction.py`,
+  `core/paths.py`, `core/watchdog.py`, `tests/e2e_checkpoint.py`,
+  `tests/e2e_safeguards.py`. `README.md`, `Agents/CONTEXT.md`, and
+  `Agents/COMPLTED.MD` are being updated in the same working tree.
+- No commit or push was made for the hardening work; the user controls
+  commits/pushes. Do not move `v0.1.0`; a new milestone tag must point at a
+  commit that contains the hardening and should be pushed separately.
+- `Agents/COMPLTED.MD` is the completion log (the filename is as provided).
+  `Agents/COMPTETION.md` is the competition brief (also as provided).
+  `Agents/PLE.md` is the newer build/check guide provided by the participant.

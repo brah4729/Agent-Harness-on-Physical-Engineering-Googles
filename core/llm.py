@@ -84,17 +84,25 @@ class LLMClient:
             timeout=1800,
         )
 
-    def marked(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def marked(
+        self,
+        messages: list[dict[str, Any]],
+        cacheable_count: int | None = None,
+    ) -> list[dict[str, Any]]:
         """Return messages with Claude prompt-cache breakpoints marked.
 
         Claude only reuses a prompt prefix when it is explicitly marked; other
-        providers cache automatically. The stored conversation is never
-        modified because each turn marks its own newest message.
+        providers cache automatically.  ``cacheable_count`` is the number of
+        leading messages to mark; callers can exclude a temporary trailing
+        prompt from the cache prefix.
         """
-        if not self.cache_mark:
+        if not self.cache_mark or not messages:
+            return messages
+        limit = len(messages) if cacheable_count is None else min(cacheable_count, len(messages))
+        if limit <= 0:
             return messages
         out = list(messages)
-        for index in {0, len(out) - 1}:
+        for index in {0, limit - 1}:
             message, content = out[index], out[index].get("content")
             if isinstance(content, str) and content:
                 out[index] = {
@@ -118,6 +126,7 @@ class LLMClient:
         *,
         wrap_up: bool = False,
         timeout: float | None = None,
+        cacheable_count: int | None = None,
     ) -> Any:
         """Call the model once (with bounded retries) and record usage.
 
@@ -127,13 +136,16 @@ class LLMClient:
             wrap_up: When true, forbid further tool calls so the model answers.
             timeout: Optional overall timeout in seconds, used to stop a call
                 before the task deadline.
+            cacheable_count: Leading messages to mark as the cacheable prefix.
+                Temporary trailing messages, such as the checkpoint flush
+                prompt, are not marked.
 
         Returns:
             The ``ChatCompletion`` returned by the gateway.
         """
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": self.marked(messages),
+            "messages": self.marked(messages, cacheable_count),
             "reasoning_effort": self.effort,
             "max_completion_tokens": MAX_OUTPUT_TOKENS,
         }
