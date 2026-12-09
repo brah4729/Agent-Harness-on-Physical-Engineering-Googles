@@ -1,0 +1,5 @@
+openai==3.26.1
+websockets==15.0.1
+pydantic==2.14.4
+pint==0.26.2
+tenacity==9.2.1

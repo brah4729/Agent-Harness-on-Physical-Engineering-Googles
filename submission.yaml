@@ -1,0 +1,11 @@
+# PLE submission manifest. See https://github.com/google-research/ple/blob/main/kit/README.md
+# `name` must be 2-39 chars of a-z, 0-9, and '-', starting with a letter or digit.
+name: symbolic-blackboard
+# Pick the final google-cloud/<id> before submitting (docs/models.md in the PLE repo).
+model_api: google-cloud/gemini-3.8-flash
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  LOG_LEVEL: "info"
