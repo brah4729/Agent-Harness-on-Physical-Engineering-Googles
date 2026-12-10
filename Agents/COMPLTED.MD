@@ -102,8 +102,8 @@ Run the baseline dev set, then test MCP against a real app-server task. See
 
 ## 2026-12-10 — six-hour hardening: checkpoint, ledger, watchdog, finish gate
 
-**Status: DONE locally; changes are uncommitted and the official container
-checks are blocked by the Windows/no-Docker environment.**
+**Status: DONE and committed as `1e7c548`; the container checks now pass on a
+separate Linux + Docker host (see the next entry).**
 
 ### What was completed
 
@@ -178,11 +178,64 @@ checks are blocked by the Windows/no-Docker environment.**
 
 ### Release state and next
 
-- The hardening is in the working tree only. `v0.1.0` still points at the
-  pre-hardening scaffold commit `6f0e6f3`; do not move it. A new milestone tag
-  must wait for a commit that contains the hardening and the user's commit/tag
-  decision.
-- Next: commit when the user asks, then run the baseline dev set and real MCP
-  task on Linux + Docker; verify the 70k checkpoint path and cache savings;
-  generate and validate `artifacts/`; then create the final release tag. See
-  `Agents/CONTEXT.md` Section 7.
+- The hardening is committed as `1e7c548` ("harden long-run safeguards and
+  checkpoint state") on `prod`; the working tree is clean and `origin/prod`
+  matches. The earlier note that it was working-tree-only is stale.
+- `v0.1.0` still points at the pre-hardening scaffold commit `6f0e6f3`; do not
+  move it. A new milestone tag should be created separately after the remaining
+  validation and only if the user wants one.
+- Next: run the baseline dev set and a real MCP task on Linux + Docker; verify
+  the 70k checkpoint path and cache savings; generate and validate `artifacts/`;
+  then create the final release tag. See `Agents/CONTEXT.md` Section 7.
+
+## 2026-12-10 — Linux + Docker validation
+
+**Status: DONE for the build/container/protocol checks; the real dev-set run is
+still blocked by model access and the gated Hugging Face dataset.**
+
+### What was run
+
+- Cloned `google-research/ple` beside this repository and synced the kit with
+  `uv sync`.
+- Installed Harbor 0.20.0 with `websockets` for the dev-set runner.
+- No sponsored-model credentials were present in this environment, so the
+  `model` stage and smoke/MCP/cancel tasks used a deterministic local
+  OpenAI-compatible stand-in model. It is a test double, not an LLM, and cannot
+  measure answer quality.
+- The stand-in ran in a container attached to `plebench-serve-egress`: this
+  NixOS host's firewall blocks container-to-host loopback, so the usual
+  `MODEL_PROXY_URL=http://127.0.0.1:<port>/v1` route was unavailable.
+- Ran `uv run python -m kit check ../Agent-Harness-on-Physical-Engineering-Googles --cancel-test`.
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `submission.yaml` | Passed: `symbolic-blackboard`, `google-cloud/gemini-3.8-flash`. |
+| `files` | Warned only that the doc edits were uncommitted. |
+| `build` | Passed; bundle 115 MiB, built in 64 s. |
+| `model` | Passed against the stand-in through the egress proxy. |
+| `listen` | Passed; WebSocket accepted 2 s after start. |
+| `smoke` | Passed; `/app/hello.txt` written, `done` sent. |
+| `mcp` | Passed; `/app/mcp.txt` written via the MCP client, `done` sent. |
+| `cancel` | Passed; `done` within 10 s of cancellation. |
+| `artifacts` | Warned that `artifacts/` does not exist yet, as expected. |
+| Harness test suite (Linux, Python 3.12.10) | `smoke`, `e2e_fake_model`, `e2e_mcp`, `e2e_safeguards`, and `e2e_checkpoint` all passed. |
+
+No repository code changed during this validation; only these docs were
+updated.
+
+### Not run
+
+- A real `google-cloud` model proxy, so provider compatibility, prompt caching,
+  cost, and answer quality are still unverified.
+- `eval/run.py` on the 29 dev tasks: it needs the sponsored model proxy, a
+  judge, and access to the gated Hugging Face dataset (or pre-downloaded task
+  folders).
+- Real task-container app MCP servers and `kit artifacts`.
+
+### Next
+
+Point `MODEL_PROXY_URL`/`MODEL_PROXY_KEY` at a real proxy, run the baseline dev
+set, then validate and commit `artifacts/` with the harness. See
+`Agents/CONTEXT.md` Sections 5 and 7.

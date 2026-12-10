@@ -1,10 +1,10 @@
 # CONTEXT.md — handoff for the next agent
 
 Last updated: 2026-12-10
-Status: **scaffold + MCP + long-run safeguards implemented; local fake-model
-suite passes. The hardening changes are uncommitted.** The baseline dev-set run,
-real task-container MCP test, official `kit check`, and competition artifacts
-still have not started.
+Status: **scaffold + MCP + long-run safeguards implemented and committed
+(`1e7c548`); the local fake-model suite and Linux/Docker `kit check` pass
+(using a local stand-in model).** The real dev-set run, real task-container MCP
+test, and competition artifacts still have not started.
 
 Read `Agents/AGENTS.md`, `Agents/PLE.md`, and `Agents/COMPTETION.md` first.
 `Agents/PLE.md` is the current, authoritative competition workflow (it is newer
@@ -148,22 +148,26 @@ changing `serve.py` or `taskbridge.py`).
 
 ## 5. How to run and verify
 
-```powershell
-# On this machine, the existing .venv is locked by VS Code's Black formatter.
-$env:UV_PROJECT_ENVIRONMENT=".venv312"
-uv sync
-uv run python tests/smoke.py
-uv run python tests/e2e_fake_model.py
-uv run python tests/e2e_mcp.py
-uv run python tests/e2e_safeguards.py
-uv run python tests/e2e_checkpoint.py
+```bash
+# Linux/macOS: the harness needs Python 3.12.
+uv venv --python 3.12 .venv312
+uv pip install --python .venv312/bin/python -r requirements.txt
+.venv312/bin/python tests/smoke.py
+.venv312/bin/python tests/e2e_fake_model.py
+.venv312/bin/python tests/e2e_mcp.py
+.venv312/bin/python tests/e2e_safeguards.py
+.venv312/bin/python tests/e2e_checkpoint.py
+
+# On NixOS, uv's generic 3.12 build cannot start; point uv at a Nix store
+# Python instead:
+# uv venv --python /nix/store/...-python3-3.12.*/bin/python3.12 .venv312
 
 # taskbridge.py is excluded in pyproject.toml because it is vendored verbatim.
 uvx ruff@0.17.6 check .
 uvx ruff@0.17.6 format --check .
 ```
 
-Current results (2026-12-10, local Windows host):
+Current results (2026-12-10, Linux + Docker, Python 3.12.10):
 
 - `ruff check` and `ruff format --check`: pass.
 - `smoke.py`: all checks passed, including ledger, watchdog/nogood integration,
@@ -185,15 +189,30 @@ Current results (2026-12-10, local Windows host):
 Submission validation (from a clone of `google-research/ple`):
 
 ```bash
-uv run python -m kit check ../harness     # needs Linux + Docker
+uv run python -m kit check ../harness --cancel-test
 uv run python eval/run.py ../harness      # writes artifacts/
 uv run python -m kit artifacts ../harness
 ```
 
-**Not yet run:** `kit check`, `eval/run.py`, and artifact validation. This dev
-machine is Windows with no Docker, and the kit imports Linux-only `fcntl`.
-WSL Kali was checked and also has no Docker. `submission.yaml` itself was parsed
-successfully with the official `kit.spec` validator.
+`kit check --cancel-test` result on 2026-12-10 (Linux + Docker):
+
+- `submission.yaml`, `build`, `model`, `listen`, `smoke`, `mcp`, and `cancel`
+  pass. The bundle is 115 MiB. `cancel` sent `done` within 10 s.
+- Warnings only: the working tree had uncommitted doc edits, and `artifacts/`
+  does not exist yet. No stage failed.
+- **Model caveat:** this run used a deterministic local OpenAI-compatible
+  stand-in model, not Gemini. It proves the build, egress proxy, WebSocket,
+  tool loop, MCP client, and cancellation plumbing; it does **not** prove
+  sponsored-model compatibility, answer quality, prompt caching, or cost.
+- The stand-in ran in a container attached to `plebench-serve-egress` because
+  this NixOS host's firewall blocks container-to-host loopback connections.
+  A normal Linux host can instead use `MODEL_PROXY_URL=http://127.0.0.1:<port>/v1`.
+
+**Still not run:** `eval/run.py` and `kit artifacts`. They need a real
+`google-cloud` model proxy (`MODEL_PROXY_URL`/`MODEL_PROXY_KEY`) and the gated
+Hugging Face dev-set dataset (or pre-downloaded task folders). The 29-task
+baseline, real task-container MCP servers, real prompt-cache/cost measurement,
+and submission `artifacts/` remain outstanding.
 
 ## 6. What `Agents/PLE.md` adds
 
@@ -228,6 +247,10 @@ successfully with the official `kit.spec` validator.
   the state block, not in evaluator logs.
 
 ## 7. Prioritized next steps
+
+`kit check --cancel-test` now passes on Linux + Docker using a local stand-in
+model, so the container/protocol path is validated. The steps below still need
+a real sponsored-model proxy (and the gated dev-set dataset).
 
 1. **Baseline first.** Run the unmodified baseline (all flags off) on the 29
    dev tasks in a Linux + Docker environment. Record scores, tokens, cost,
@@ -282,19 +305,15 @@ successfully with the official `kit.spec` validator.
 
 ## 9. Git and release state
 
-- Branch `prod`, HEAD `6f0e6f3` ("base build is done and memory optimize").
-- Local annotated tag `v0.1.0` exists. Its peeled commit is `6f0e6f3`, and
-  `origin` has the same tag at that commit. The tag annotation is
-  "PLE harness scaffold with MCP app-server support."
-- The hardening work is **uncommitted** in the working tree. Modified:
-  `core/blackboard.py`, `core/llm.py`, `core/nogoods.py`, `core/telemetry.py`,
-  `harness.py`, `tests/smoke.py`. Untracked: `core/compaction.py`,
-  `core/paths.py`, `core/watchdog.py`, `tests/e2e_checkpoint.py`,
-  `tests/e2e_safeguards.py`. `README.md`, `Agents/CONTEXT.md`, and
-  `Agents/COMPLTED.MD` are being updated in the same working tree.
-- No commit or push was made for the hardening work; the user controls
-  commits/pushes. Do not move `v0.1.0`; a new milestone tag must point at a
-  commit that contains the hardening and should be pushed separately.
+- Branch `prod`, HEAD `1e7c548` ("harden long-run safeguards and checkpoint
+  state"), up to date with `origin/prod`; the working tree is clean.
+- The hardening work (checkpoint compaction, file ledger, watchdog, finish gate,
+  safe state paths, expanded telemetry, and the new e2e tests) is committed in
+  `1e7c548`. Earlier notes saying it was uncommitted are stale.
+- Local annotated tag `v0.1.0` is still at the pre-hardening scaffold commit
+  `6f0e6f3` ("base build is done and memory optimize"); `origin` has the same
+  tag at that commit. Do not move `v0.1.0`; a new milestone tag should point at
+  `1e7c548` or later, after the remaining validation and only if the user asks.
 - `Agents/COMPLTED.MD` is the completion log (the filename is as provided).
   `Agents/COMPTETION.md` is the competition brief (also as provided).
   `Agents/PLE.md` is the newer build/check guide provided by the participant.

@@ -150,32 +150,33 @@ runs can point them at any OpenAI-compatible endpoint. Safeguard knobs:
 
 ## Quick start (local dev)
 
-On Windows this repository may need a separate virtual environment because the
-default `.venv` can be locked by an editor:
+The runtime needs Python 3.12:
 
-```powershell
-$env:UV_PROJECT_ENVIRONMENT = ".venv312"
-uv sync
-uv run python tests/smoke.py
-uv run python tests/e2e_fake_model.py
-uv run python tests/e2e_mcp.py
-uv run python tests/e2e_safeguards.py
-uv run python tests/e2e_checkpoint.py
+```bash
+uv venv --python 3.12 .venv312
+uv pip install --python .venv312/bin/python -r requirements.txt
+.venv312/bin/python tests/smoke.py
+.venv312/bin/python tests/e2e_fake_model.py
+.venv312/bin/python tests/e2e_mcp.py
+.venv312/bin/python tests/e2e_safeguards.py
+.venv312/bin/python tests/e2e_checkpoint.py
 ```
+
+On NixOS, uv's generic Python build cannot start; pass a Nix store Python 3.12
+to `uv venv --python` instead. On Windows, set
+`$env:UV_PROJECT_ENVIRONMENT = ".venv312"` before `uv sync`.
 
 Static checks:
 
-```powershell
+```bash
 uvx ruff@0.17.6 check .
 uvx ruff@0.17.6 format --check .
 ```
 
 Start the server locally with:
 
-```powershell
-$env:PORT = "8765"
-$env:MODEL_NAME = "local-dev"
-uv run python serve.py
+```bash
+PORT=8765 MODEL_NAME=local-dev uv run python serve.py
 ```
 
 ## Submission checks
@@ -183,12 +184,15 @@ uv run python serve.py
 Run from a clone of `google-research/ple` (Linux + Docker required):
 
 ```bash
-uv run python -m kit check ../harness
+uv run python -m kit check ../harness --cancel-test
 uv run python eval/run.py ../harness
 uv run python -m kit artifacts ../harness
 ```
 
-The official `kit check`, the 29-task dev run, real task-container MCP servers,
-and `artifacts/` generation have not been run on this Windows development host.
-The local fake-model/fake-evaluator suite passes; real prompt-cache and cost
-improvements must be measured in a proxy-backed dev run.
+On 2026-12-10, `kit check --cancel-test` passed on Linux + Docker: the bundle
+was 115 MiB, and the build, model, listen, smoke, MCP, and cancel stages all
+passed. The model stage used a deterministic local OpenAI-compatible stand-in,
+not Gemini, so sponsored-model compatibility, prompt caching, cost, and answer
+quality still need a proxy-backed dev run. `eval/run.py` and `artifacts/`
+generation also need the gated Hugging Face dev-set dataset. The local
+fake-model/fake-evaluator suite passes on Linux with Python 3.12.
