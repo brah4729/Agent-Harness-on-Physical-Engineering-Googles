@@ -246,11 +246,77 @@ uv run python -m kit artifacts ../harness
   this NixOS host's firewall blocks container-to-host loopback connections.
   A normal Linux host can instead use `MODEL_PROXY_URL=http://127.0.0.1:<port>/v1`.
 
-**Still not run:** `eval/run.py` and `kit artifacts`. They need a real
-`google-cloud` model proxy (`MODEL_PROXY_URL`/`MODEL_PROXY_KEY`) and the gated
-Hugging Face dev-set dataset (or pre-downloaded task folders). The 29-task
-baseline, real task-container MCP servers, real prompt-cache/cost measurement,
-and submission `artifacts/` remain outstanding.
+**Still not run:** the 29-task baseline, and submission `artifacts/`. A
+`google-cloud` model proxy (`MODEL_PROXY_URL`/`MODEL_PROXY_KEY`) is needed for a
+leaderboard-comparable score. The gated dataset itself is now accessible (below).
+
+## 5b. Dev set: access, and what actually runs (2026-12-11)
+
+### Getting the tasks
+
+The dataset is `gated: "auto"`; unauthenticated task files return 401 while the
+README returns 200. A `HF_TOKEN` exported in a terminal does **not** reach an
+agent shell, because each tool call runs a fresh shell. Two working options:
+
+```bash
+hf auth login                                  # persists it
+# or: write the token where every shell sees it
+printf '%s' "$HF_TOKEN" > ~/.cache/huggingface/token && chmod 600 ~/.cache/huggingface/token
+```
+
+All 29 dev tasks are cached under
+`~/.cache/plebench/tasks/b3857a3fea39a695e18f845d4a88f29442e96e75/` (1.2 GB,
+each with `task.toml`). Hugging Face rate-limits aggressively (90–110 s
+backoffs every few files), so `hf download` must be backgrounded.
+
+### Running a local model through the real kit
+
+`--model-base-url` **requires** an `openai-compatible/<model>` entry; it refuses
+a `google-cloud` one. Keep the committed entry on
+`google-cloud/gemini-3.8-flash` and use a separate local entry
+(`model_api: openai-compatible/lfm3:1.7b`, placeholder
+`model_base_url: https://llm.example.org/v1`) for local runs. `model_base_url`
+in the manifest must be a public HTTPS DNS name; the CLI flag may be plain
+`http://` on an IP.
+
+On this NixOS host two environment facts govern every local run:
+
+1. **Containers cannot reach the host at all.** `networking.firewall` allows
+   only port 22, so the egress proxy gets HTTP 502 for `172.17.0.1`,
+   `172.19.0.1`, and `host.docker.internal:host-gateway` alike, even though the
+   host answers 200 to itself. Run the model server *in a container* on
+   `plebench-serve-egress` instead, and mount blobs at
+   `/root/.ollama/models` (`/root/.ollama` yields an empty `ollama list`).
+2. **Beware an accidental `~/.git`.** Any git tool operating under `$HOME`
+   resolves upward to it; with zero commits, `git rev-parse HEAD` fails and
+   Harbor dies with `fatal: bad revision 'HEAD'`. `GIT_CEILING_DIRECTORIES`
+   does *not* help, because `eval/run.py` allowlists Harbor's environment
+   (`HARBOR_ENV`, run.py:186-204). Remove or commit that repo.
+
+### Results
+
+| run | task | outcome |
+|---|---|---|
+| `local-smoke` | `data-center-site-model` | **graded**: score 0.0, `complete: true`, `unmeasured: []`, 695 s, 64,175 in / 54,891 cached / 16,684 out. Verifier `{"reward": 0.0}` with `EXTRACTION_FAILED` / `gate_errors: ["file:no_buildings"]` ("no IfcBuilding entities"). |
+| `local-mep` | `data-hall-mep-routing` | agent ran 2,931 s, 481,769 in / 446,214 cached / 38,302 out, then **OOM-killed**: `serve: … the server exited with status 137`, and Harbor could not copy the deliverable (`no container found for service "main"`). Recorded `evaluator: RuntimeError`. |
+| `local-mep2` | `data-hall-mep-routing` | stopped deliberately after ~35 min; the 1.7B model never replaced the submission stub. |
+
+`local-smoke` is the load-bearing result: it proves the whole chain —
+harness → serve container → egress proxy → model → deliverable → verifier
+container → grader → `results.json` + `export.json`. Token and cache
+accounting are real (85% cache hit rate). A 0.0 score is the model, not the
+harness: a 1.7B cannot author a valid IFC.
+
+**The `137` is a memory ceiling, not a defect.** The task wants 4 GB, the model
+holds ~1.1 GB, and this box has 15.2 GB total with ~1.5 GB free / 3.7 GB
+available once the desktop is running. Free RAM before attempting another
+4 GB task container, or accept that this hardware cannot run them.
+
+### Before spending a real model's budget
+
+`data-hall-mep-routing` ships `tests/canary/solution.py`, which copies the
+reference IFC. Running it proves the *grader* is green independently of model
+quality — a cheap check that scoring works.
 
 ## 6. What `Agents/PLE.md` adds
 
@@ -286,34 +352,48 @@ and submission `artifacts/` remain outstanding.
 
 ## 7. Prioritized next steps
 
-`kit check --cancel-test` now passes on Linux + Docker using a local stand-in
-model, so the container/protocol path is validated. The steps below still need
-a real sponsored-model proxy (and the gated dev-set dataset).
+The container/protocol path is validated end to end (see 5b): a real dev task
+was built, run, graded, and exported. What remains is a model capable of
+solving the tasks. Steps 1–4 below are now blocked on **model access**, not on
+harness work.
 
-1. **Baseline first.** Run the unmodified baseline (all flags off) on the 29
-   dev tasks in a Linux + Docker environment. Record scores, tokens, cost,
-   runtime, and a failure taxonomy. `eval/run.py` exports deliverables and
-   `final_message.md` into `artifacts/`; `trace_metrics.json` lives in the
-   serve container's `$HOME` and is ephemeral, but the `TRACE_METRICS` log line
-   is in the kit logs. Decide how to collect metrics across tasks for Figures 2
-   and 3.
-2. **Test MCP against a real task.** Pick a dev task with a document,
-   spreadsheet, email, or CAD app server. Verify discovery with a keyword,
-   schemas, `tools/call` arguments, session reuse, error text, and behavior on a
-   catalog with hundreds of tools.
-3. **Measure the checkpoint/cache claim.** Run a long task and confirm actual
-   provider `prompt_tokens`, `cache_read_tokens`, and cost; the local fake runs
-   only exercise the turn trigger and do not prove cache savings.
-4. **Exercise watchdog/gate over hours.** Verify no-write and milestone nudges on
-   a six-hour task, and confirm the finish gate does not deadlock on stale
+1. **Get a real model.** Either the sponsored `google-cloud/<id>` proxy
+   (`MODEL_PROXY_URL`/`MODEL_PROXY_KEY`) or a judge plus a strong
+   self-served model. Until then every dev score is 0.0 and says nothing.
+2. **Prove the grader with the canary.** Before a paid run, run
+   `data-hall-mep-routing`'s `tests/canary/solution.py` (it copies the
+   reference IFC) to confirm scoring passes independent of model quality.
+3. **Baseline first.** Run the unmodified baseline (all flags off) on the 29
+   dev tasks. Record scores, tokens, cost, runtime, and a failure taxonomy.
+   `eval/run.py` exports deliverables and `final_message.md` into `artifacts/`;
+   `trace_metrics.json` lives in the serve container's `$HOME` and is
+   ephemeral, but the `TRACE_METRICS` log line is in the kit logs. Roll up with
+   `scripts/collect_metrics.py`.
+4. **Test MCP against a real task.** The local MCP stage already warns
+   (`/app/mcp.txt` missing) on a 1.7B model; verify discovery, schemas,
+   `tools/call` arguments, session reuse, error text, and a catalog with
+   hundreds of tools once a capable model is available.
+5. **Measure the checkpoint/cache claim.** `local-smoke` already shows real
+   cache accounting (54,891 of 64,175 input tokens cached), but on a local
+   model with zero cost. Confirm provider `cache_read_tokens` and cost on the
+   sponsored proxy.
+6. **Exercise watchdog/gate over hours.** Verify no-write and milestone nudges
+   on a six-hour task, and confirm the finish gate does not deadlock on stale
    parameters or unresolved clashes.
-5. **Ablations + cross-model + scaling sweep.** Follow `Agents/COMPTETION.md`
+7. **Ablations + cross-model + scaling sweep.** Follow `Agents/COMPTETION.md`
    Section 4. At least two model families are required for Stage 1. Keep a
    negative-results log.
-6. **Artifacts, figures, writeup.** Run the dev set, validate and commit
+8. **Artifacts, figures, writeup.** Run the dev set, validate and commit
    `artifacts/` with the harness, then generate Figure 1 (architecture), Figure
    2 (score vs. cost), Figure 3 (failure breakdown), and the ≤ 2,000-word
    writeup with the commit SHA.
+
+### Hardware limits on this machine
+
+No GPU; 16 CPUs; 15.2 GB RAM with ~1.5 GB free under normal desktop load. A
+4 GB task container plus a local model OOM-kills the serve container (exit
+137, observed). Do not schedule another local 4 GB task without freeing memory
+first.
 
 ## 8. Decisions and open questions
 
@@ -347,16 +427,30 @@ a real sponsored-model proxy (and the gated dev-set dataset).
 
 ## 9. Git and release state
 
-- Branch `prod`, HEAD `5a38372` ("document linux docker validation") was the base
-  for this work; `1e7c548` ("harden long-run safeguards and checkpoint state") is
-  the earlier hardening baseline named in `Agents/TASK.md`.
+- Branch `prod`. `5a38372` ("document linux docker validation") was the base
+  for the hardening work; `1e7c548` ("harden long-run safeguards and checkpoint
+  state") was the hardening baseline named in `Agents/TASK.md`.
 - The pre-live-run hardening queue (`Agents/TASK.md`, Tasks 1–6) is committed and
   tagged `v0.2.0`: streaming/sanitizer LLM client, `blackboard set` gate hook,
   MCP namespace index, fully pinned `requirements.txt`, the offline metrics
   collector, and a container-ready stand-in model.
+- Since then, on `prod`: `67bc4fc` (real local Ollama e2e, `tests/e2e_local_model.py`),
+  `a1912e4` (dev-set access and the local-model kit run), `3db64cc` (first
+  end-to-end graded dev task).
 - Local annotated tag `v0.1.0` is still at the pre-hardening scaffold commit
   `6f0e6f3` ("base build is done and memory optimize"); do not move it.
   `v0.2.0` marks the hardening queue.
+- **Pushes are currently blocked.** `origin` is HTTPS and its
+  `ksshaskpass` helper cannot run non-interactively; the SSH path fails because
+  `~/.ssh/id_ed25519` is passphrase-encrypted (`aes256-ctr`/`bcrypt`) and the
+  agent holds no identities. From an interactive terminal:
+  `ssh-add ~/.ssh/id_ed25519`, then push over
+  `git@github.com:brah4729/Agent-Harness-on-Physical-Engineering-Googles.git`.
+  Local `prod` was ahead of `origin/prod` (`5a38372`) at the time of writing.
+- An accidental repository existed at `/home/e/.git` (zero commits, zero refs,
+  3,649 dangling blobs) and broke Harbor with `fatal: bad revision 'HEAD'`
+  because task dirs under `~/.cache/plebench` resolved upward to it. It was
+  moved to `/home/e/.git-disabled-20261211` (reversible; nothing was committed).
 - `artifacts/` is intentionally absent: it is generated by `eval/run.py` after
   the dev-set run and must be committed together with the code.
 - `Agents/COMPLTED.MD` is the completion log (the filename is as provided).

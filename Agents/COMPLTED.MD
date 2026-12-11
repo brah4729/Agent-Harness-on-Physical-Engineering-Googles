@@ -27,16 +27,32 @@
 - **A real dev task now runs.** `eval/run.py … --tasks data-hall-mep-routing`
   builds the task image and starts a Harbor trial; the served model answers
   (~30 tok/s on CPU) inside the task container.
-- **A full dev task was graded end to end**, on the `data-center-site-model`
-  attempt that completed before the git fix:
-  `score 0.0`, `complete: true`, `unmeasured: []`, `status: ok`, 695 s,
-  64,175 input / 54,891 cached / 16,684 output tokens. The verifier ran and
-  returned `{"reward": 0.0}` with
-  `{"verdict": "EXTRACTION_FAILED", "gate_errors": ["file:no_buildings"],
-  "detail": "no IfcBuilding entities"}` — i.e. the grader parsed real output
-  and rejected it on an IFC validity gate, which is the correct behaviour for
-  an unusable deliverable. Token counting, cache accounting, grading and the
-  results/export writers are all proven.
+
+### Results
+
+| run | task | outcome |
+|---|---|---|
+| `local-smoke` | `data-center-site-model` | **graded**: score 0.0, `complete: true`, `unmeasured: []`, `status: ok`, 695 s, 64,175 in / 54,891 cached / 16,684 out. Verifier `{"reward": 0.0}`, `EXTRACTION_FAILED`, `gate_errors: ["file:no_buildings"]` ("no IfcBuilding entities"). |
+| `local-mep` | `data-hall-mep-routing` | agent ran 2,931 s (481,769 in / 446,214 cached / 38,302 out), then **OOM-killed**: `serve: … the server exited with status 137`; Harbor could not copy the deliverable (`no container found for service "main"`). Recorded `evaluator: RuntimeError`. |
+| `local-mep2` | `data-hall-mep-routing` | stopped deliberately after ~35 min; the 1.7B model never replaced the submission stub. |
+
+`local-smoke` is the load-bearing result: harness → serve container → egress
+proxy → model → deliverable → verifier container → grader → `results.json` +
+`export.json` all proven, with real token and cache accounting (85% cache hit
+rate). A 0.0 score is the model, not the harness: a 1.7B cannot author a valid
+IFC. The grader parsed real output and rejected it on an IFC validity gate,
+which is the correct behaviour for an unusable deliverable.
+
+**The `137` is a memory ceiling, not a defect.** The task wants 4 GB, the model
+holds ~1.1 GB, and this box has 15.2 GB total with ~1.5 GB free / 3.7 GB
+available under normal desktop load. Free RAM before attempting another 4 GB
+task container, or accept that this hardware cannot run them.
+
+### Before spending a real model's budget
+
+`data-hall-mep-routing` ships `tests/canary/solution.py`, which copies the
+reference IFC. Running it proves the *grader* is green independently of model
+quality — a cheap check that scoring works.
 
 ### Blockers found and fixed
 
@@ -57,8 +73,9 @@
 
 ### Notes for a real score
 
-- No GPU: 16 CPUs, 14 GB RAM, ~6 GB free, CPU-only 1.7B model. Scores will be
-  near zero and are a plumbing signal only.
+- No GPU: 16 CPUs, 15.2 GB RAM with ~1.5 GB free / 3.7 GB available under
+  normal desktop load, CPU-only 1.7B model. Scores will be near zero and are a
+  plumbing signal only.
 - Judge: `checks` tasks need no LLM judge; `rubric`/`checks-judge` tasks do, and
   1.7B grade sensibly on nothing. `JUDGE_BASE_URL` falls back to the entry's own
   model when unset.

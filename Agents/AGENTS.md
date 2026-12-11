@@ -111,6 +111,37 @@ uv run python -m kit artifacts ../my-ple-harness
 ```
 Before final submission, confirm `submission.yaml` points to the chosen `google-cloud/<id>` model, remove any local `.env`, and commit code + unpacked `artifacts/` in a single commit.
 
+### Running the dev set on a locally served model
+
+`--model-base-url` only works with an `openai-compatible/<model>` entry; it
+refuses a `google-cloud` one. Keep the committed entry on
+`google-cloud/gemini-3.8-flash` and use a throwaway copy for local runs:
+
+```bash
+# a local entry: model_api: openai-compatible/lfm3:1.7b
+#                model_base_url: https://llm.example.org/v1  (placeholder)
+cd ~/projects/py/ple
+MODEL_API_KEY=local-dev python -m kit check <entry> --model-base-url http://<model-host>:<port>/v1
+MODEL_API_KEY=local-dev python eval/run.py <entry> --model-base-url http://<model-host>:<port>/v1 \
+  --tasks data-hall-mep-routing --trials 1 --attempts 1 --out <dir>
+```
+
+Two host facts that cost real debugging time:
+
+* **Containers cannot reach this host's loopback.** The egress proxy gets HTTP
+  502 for `172.17.0.1`, `172.19.0.1`, and `host.docker.internal:host-gateway`
+  alike, because `networking.firewall` allows only port 22. Run the model
+  server *in a container* on `plebench-serve-egress` and mount Ollama blobs at
+  `/root/.ollama/models` (`/root/.ollama` gives an empty `ollama list`).
+* **An accidental `~/.git` breaks Harbor** with `fatal: bad revision 'HEAD'`,
+  since task dirs under `~/.cache/plebench` resolve upward to it.
+  `GIT_CEILING_DIRECTORIES` does not help — `eval/run.py` allowlists Harbor's
+  environment (`HARBOR_ENV`).
+
+A 4 GB task container plus a local model OOM-kills the serve container
+(`status 137`); free memory first. Verify the grader independently of model
+quality with `data-hall-mep-routing`'s `tests/canary/solution.py`.
+
 ## 8. Coding Agent Orchestrator Loop
 
 When running an automated coding-agent loop against `task.md`, follow this exact control flow on every iteration:
@@ -146,3 +177,5 @@ uvx ruff@0.17.6 format --check .
 .venv312/bin/python tests/e2e_mcp.py
 .venv312/bin/python tests/e2e_safeguards.py
 .venv312/bin/python tests/e2e_checkpoint.py
+.venv312/bin/python tests/e2e_local_model.py
+```
