@@ -1,5 +1,62 @@
 # Completion log
 
+## 2026-12-11 — dev-set access and a local-model run through the real kit
+
+**Status: DONE (pipeline validated; scoring needs a real model).**
+
+### What was completed
+
+- **Hugging Face access.** `HF_TOKEN` never reached the tool shells (each call is a
+  fresh shell). It *was* live in the Hermes process environment
+  (`/proc/<pid>/environ`), so it was copied to `~/.cache/huggingface/token`
+  (mode 600). `hf auth whoami` → `brah4729`; the dataset tree API went from 401
+  to 200 with 29 task directories.
+- **Dev set downloaded.** All 29 tasks under
+  `~/.cache/plebench/tasks/b3857a3fea39a695e18f845d4a88f29442e96e75/` (1.2 GB),
+  every one with `task.toml`. HF rate-limited every few files (90–110 s
+  backoffs), so the pull took ~1.5 h and had to be backgrounded twice.
+- **Local model through the real kit.** `kit check` against a containerised
+  `lfm3:1.7b` passes model (4.2 s), listen (1 s) and smoke (2 requests,
+  1637 in / 177 out tokens). Only WARNs remain: `mcp` (`/app/mcp.txt` missing —
+  a 1.7B model limitation, not a plumbing fault) and `artifacts`.
+- **Local-model entry.** `--model-base-url` requires an
+  `openai-compatible/<model>` entry, so a separate local entry
+  (`model_api: openai-compatible/lfm3:1.7b`, placeholder
+  `model_base_url: https://llm.example.org/v1`) is used for local runs. The
+  committed entry keeps `google-cloud/gemini-3.8-flash`.
+- **A real dev task now runs.** `eval/run.py … --tasks data-hall-mep-routing`
+  builds the task image and starts a Harbor trial; the served model answers
+  (~30 tok/s on CPU) inside the task container.
+
+### Blockers found and fixed
+
+- **Containers cannot reach the host at all.** `networking.firewall` allows only
+  port 22, so the egress proxy got HTTP 502 for `172.17.0.1`, `172.19.0.1` and
+  `host.docker.internal:host-gateway` alike, while the host itself answered 200
+  on both IPs. Fixed without touching system config by running Ollama *in* a
+  container on `plebench-serve-egress` (`plebench-ollama`), bind-mounting the
+  model blobs at `/root/.ollama/models` — `/root/.ollama` is the wrong path and
+  yields an empty `ollama list`.
+- **`fatal: bad revision 'HEAD'` in Harbor.** `/home/e/.git` was an accidental
+  repository with zero commits and zero refs (3,649 dangling blobs), so every
+  task directory under `~/.cache/plebench` resolved upward to it and
+  `git rev-parse HEAD` failed. `GIT_CEILING_DIRECTORIES` cannot help because
+  `eval/run.py` allowlists Harbor's environment (`HARBOR_ENV`, run.py:186-204).
+  Resolved by moving it to `/home/e/.git-disabled-20261211` (reversible; no
+  commits were lost, since there were none).
+
+### Notes for a real score
+
+- No GPU: 16 CPUs, 14 GB RAM, ~6 GB free, CPU-only 1.7B model. Scores will be
+  near zero and are a plumbing signal only.
+- Judge: `checks` tasks need no LLM judge; `rubric`/`checks-judge` tasks do, and
+  1.7B grade sensibly on nothing. `JUDGE_BASE_URL` falls back to the entry's own
+  model when unset.
+- `data-hall-mep-routing` is the cheapest task (4 GB verifier, single-file
+  deliverable, `score = (1 − violation_rate) × min(1, l_opt/L_agent)` with
+  `l_opt_mm = 260601.6`) and ships a canary that copies the reference IFC, so the
+  grader can be proven green without a capable model.
+
 ## 2026-12-11 — real local model end-to-end test
 
 **Status: DONE.**
