@@ -27,6 +27,16 @@
 - **A real dev task now runs.** `eval/run.py … --tasks data-hall-mep-routing`
   builds the task image and starts a Harbor trial; the served model answers
   (~30 tok/s on CPU) inside the task container.
+- **A full dev task was graded end to end**, on the `data-center-site-model`
+  attempt that completed before the git fix:
+  `score 0.0`, `complete: true`, `unmeasured: []`, `status: ok`, 695 s,
+  64,175 input / 54,891 cached / 16,684 output tokens. The verifier ran and
+  returned `{"reward": 0.0}` with
+  `{"verdict": "EXTRACTION_FAILED", "gate_errors": ["file:no_buildings"],
+  "detail": "no IfcBuilding entities"}` — i.e. the grader parsed real output
+  and rejected it on an IFC validity gate, which is the correct behaviour for
+  an unusable deliverable. Token counting, cache accounting, grading and the
+  results/export writers are all proven.
 
 ### Blockers found and fixed
 
