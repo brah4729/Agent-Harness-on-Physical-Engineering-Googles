@@ -1,5 +1,81 @@
 # Completion log
 
+## 2026-12-10 — pre-live-run hardening queue (Tasks 1–6)
+
+**Status: DONE.** Baseline `1e7c548`; work sits on top of `5a38372`, committed
+and tagged `v0.2.0`.
+
+### What was completed
+
+1. **Per-model sanitizer, streaming, `reasoning_effort`** (`core/llm.py`,
+   `harness.py`). Requests are now streamed with
+   `stream_options={"include_usage": true}` and reassembled — text deltas,
+   tool-call deltas accumulated by `index` (id/name/arguments), finish reason,
+   and usage. A non-JSON (non-streamed) reply falls back cleanly. Per-family
+   sanitization strips parameters a provider rejects: Claude loses
+   `temperature`/`top_p`/`top_k`/`thinking.budget_tokens`, gains
+   `max_tokens=32000` when unset, and keeps at most 4 `cache_control` markers;
+   Gemini loses `thinkingBudget` and caps `max_tokens` at 65536.
+   `REASONING_EFFORT` is only sent when set. `BadRequestError` never retries.
+   `asyncio.CancelledError` propagates immediately and the stream is closed.
+   `Context.written`/`Context.last_text` plus `note_progress()` keep
+   `session.final_message` accurate when a deliverable is written, a checkpoint
+   completes, or a cancel arrives mid-task.
+2. **Auto qualitative gate on `blackboard set`** (`harness.py`). With both
+   `ENABLE_BLACKBOARD` and `ENABLE_QUAL_GATE` on, any value that parses as a
+   `pint` quantity is checked automatically. Failures increment
+   `qualitative_gate_catches`, return exact unit diagnostics in the tool result,
+   and never write a nogood or call the model again. `check_value` still works
+   with the blackboard off.
+3. **MCP namespace index** (`harness.py`). `mcp_list` without a query now
+   returns the total count, a prefix index (`cad_ (42), excel_ (35), …`) grouped
+   on `_ . - /`, up to `limit` samples, and a filter hint; query behavior is
+   unchanged. A synthetic 300-tool, >500 KB catalog now answers in under 4 KB.
+4. **Pinned transitive closure** (`requirements.txt`). Compiled from
+   `pyproject.toml` for `x86_64-unknown-linux-gnu` / CPython 3.12: 20 packages,
+   no dev or plotting libraries. Installing only this file into a fresh venv
+   passes the whole suite.
+5. **Offline metrics collector** (`scripts/collect_metrics.py`). Stdlib-only;
+   scans logs recursively for `TRACE_METRICS` lines, dedupes by
+   `(task_id, run_id|filename)`, writes summary JSON plus a flat CSV with all
+   telemetry columns, and prints a stdout summary.
+6. **Final verification.** Local gate plus `kit check --rebuild --cancel-test`
+   on Linux + Docker against a containerised stand-in model
+   (`tests/fake_model_server.py`).
+
+### Verification
+
+| Check | Result |
+|---|---|
+| `ruff check` / `ruff format --check` | Passed; 30 files (`taskbridge.py` excluded). |
+| `python -m compileall -q core harness.py serve.py tests scripts` | Passed. |
+| `tests/smoke.py` | Passed: all v1 checks plus sanitizer, streaming, no-retry-400, cancellation, `blackboard set` gate, namespace index, metrics collector. |
+| `tests/e2e_fake_model.py` | Passed: 2 calls, `write_file`, `done`. |
+| `tests/e2e_mcp.py` | Passed: 3 calls, all four MCP methods, `done`. |
+| `tests/e2e_safeguards.py` | Passed: 1 gate bounce, verified finish. |
+| `tests/e2e_checkpoint.py` | Passed: 1 checkpoint, 335 tokens saved. |
+| Clean venv from `requirements.txt` only | Passed; all five suites green. |
+| `kit check ../Agent-Harness-on-Physical-Engineering-Googles --rebuild --cancel-test` | All stages passed: `submission.yaml`, `build` (bundle 115 MiB, 56 s), `model`, `listen`, `smoke` (1 request), `mcp` (5 requests), `cancel` (`done` in under 10 s). Warnings only for uncommitted files and the absent `artifacts/`. |
+| `scripts/collect_metrics.py` on real kit logs | Passed: correct summary JSON + CSV; 3 identical lines collapse to 1 task with 2 duplicates reported. |
+
+### Fixed during verification
+
+- The new stand-in model emitted tool-call deltas without `id`/`name` because it
+  compared string slices with `is`; the harness saw nameless calls and the
+  `kit check` smoke stage looped 13,820 model requests in 3.5 minutes. Fixed by
+  emitting `id`/`name` on the first delta of each call by position.
+- The MCP stage then wrote the wrong content because the kit's stub mints a
+  random `MCP-XXXXXXXX` word; the stand-in now reads that word out of the tool
+  result and writes it. 1,870 requests became 5.
+
+### Not run
+
+- A real `google-cloud` model proxy: provider compatibility, prompt caching,
+  cost, and answer quality remain unverified.
+- `eval/run.py` on the 29 dev tasks (needs the sponsored proxy, a judge, and the
+  gated Hugging Face dataset), real task-container app MCP servers, and
+  `kit artifacts`. `artifacts/` is deliberately not committed.
+
 ## 2026-12-09 — bare-minimum scaffold
 
 **Status: DONE.**

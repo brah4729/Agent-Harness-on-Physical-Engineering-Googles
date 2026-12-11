@@ -37,7 +37,7 @@ from core.compaction import checkpoint_message, compact_messages, estimate_token
 from core.llm import LLMClient
 from core.nogoods import NogoodStore
 from core.paths import task_state_path
-from core.qualitative_gate import check_value
+from core.qualitative_gate import check_value, ureg
 from core.telemetry import Telemetry
 from core.watchdog import Watchdog
 
@@ -207,6 +207,8 @@ class Context:
     state_tool_id: str = ""
     state_chars: int = 0
     blackboard_path: str = ""
+    written: list[str] = field(default_factory=list)
+    last_text: str = ""
 
 
 def tool(
@@ -334,8 +336,9 @@ def build_tools(session: Any = None) -> list[dict[str, Any]]:
                 tool(
                     "mcp_list",
                     "List tools exposed by a task app (MCP) server. Pass query=... "
-                    "to filter and get input schemas; without a query only names and "
-                    "short descriptions are returned (default 5, max 10).",
+                    "to filter and get input schemas; without a query you get the total "
+                    "count, a prefix/namespace index for large catalogs, and a few "
+                    "sample names (default 5, max 10).",
                     {"server": "string", "query": "string", "limit": "number"},
                     required=[],
                 ),
@@ -434,6 +437,34 @@ def _coerce(raw: Any) -> Any:
         return raw
 
 
+def _gate_set_value(ctx: Context, args: dict[str, Any], key: str) -> str:
+    """Run the zero-token qualitative gate on a numeric ``blackboard set``.
+
+    Only values that parse as a physical quantity are checked; free text (model
+    numbers, part names) passes through untouched.  Failures are soft warnings
+    in the tool result — never a hard nogood and never an extra model call.
+    """
+    raw = _coerce(args.get("value"))
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        return ""
+    unit = str(args.get("unit") or "").strip() or None
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if isinstance(raw, str):
+        try:
+            quantity = ureg.parse_expression(text)
+        except Exception:  # noqa: BLE001 - free text is not a physical quantity
+            return ""
+        if quantity.dimensionless and unit is None:
+            return ""
+    result = check_value(raw, unit, name=key)
+    if result.ok:
+        return f"; gate ok: {result.normalized}"
+    ctx.telemetry.bump("qualitative_gate_catches")
+    return f"; GATE WARNING (value kept, verify before use): {result.message}"
+
+
 def _blackboard_tool(ctx: Context, args: dict[str, Any], session: Any | None = None) -> str:
     """Execute one blackboard tool action."""
     action = str(args.get("action") or "").strip().lower()
@@ -468,6 +499,8 @@ def _blackboard_tool(ctx: Context, args: dict[str, Any], session: Any | None = N
                 stale = atms.mark_stale(board.params, key)
                 ctx.stale_invalidations += len(stale)
         suffix = f"; stale: {', '.join(stale)}" if stale else ""
+        if FLAGS["ENABLE_QUAL_GATE"]:
+            suffix += _gate_set_value(ctx, args, key)
         return f"set {key} = {board.get_param(key).value}{suffix}"
     if action == "get":
         key = str(args.get("key") or "").strip()
@@ -600,6 +633,24 @@ async def _mcp_client(session: Any, ctx: Context, requested: Any) -> tuple[str, 
     return name, client
 
 
+PREFIX_SPLIT = re.compile(r"[_.\-/]")
+
+
+def namespace_index(names: list[str], limit: int = 12) -> list[tuple[str, int]]:
+    """Group tool names by the prefix before their first separator.
+
+    Large MCP catalogs (hundreds of tools, > 500 KB) cannot be listed into
+    context.  A compact prefix index such as ``cad_ (42), excel_ (35)`` lets the
+    model ask for one group at a time.  Tools with no separator are grouped
+    under their own name, so the function never invents a namespace.
+    """
+    counts: Counter[str] = Counter()
+    for name in names:
+        head = PREFIX_SPLIT.split(name, maxsplit=1)[0] if PREFIX_SPLIT.search(name) else name
+        counts[head or name] += 1
+    return counts.most_common(limit)
+
+
 async def _mcp_list(session: Any, ctx: Context, args: dict[str, Any]) -> str:
     """Discover MCP tools without dumping a huge catalog into context."""
     name, client = await _mcp_client(session, ctx, args.get("server"))
@@ -620,18 +671,34 @@ async def _mcp_list(session: Any, ctx: Context, args: dict[str, Any]) -> str:
             }
             for item in matched[:limit]
         ]
-    else:
-        listing = [
-            {"name": item["name"], "description": item["description"][:200]}
-            for item in matched[:limit]
-        ]
-    payload: dict[str, Any] = {
+        payload: dict[str, Any] = {
+            "server": name,
+            "total": len(tools),
+            "matched": len(matched),
+            "tools": listing,
+        }
+        if len(matched) > limit:
+            payload["hint"] = f"{len(matched) - limit} more matches; narrow the query"
+        return clip(json.dumps(payload, ensure_ascii=False), ctx)
+
+    listing = [
+        {"name": item["name"], "description": item["description"][:200]} for item in matched[:limit]
+    ]
+    payload = {
         "server": name,
         "total": len(tools),
         "matched": len(matched),
         "tools": listing,
     }
-    if not query and len(tools) > limit:
+    if len(tools) > limit:
+        groups = namespace_index([item["name"] for item in tools])
+        rendered = ", ".join(f"{prefix} ({count})" for prefix, count in groups)
+        payload["namespaces"] = rendered
+        payload["hint"] = (
+            f'{len(tools)} tools in {len(groups)} groups; call mcp_list(query="<prefix>") '
+            "to list one group with input schemas"
+        )
+    else:
         payload["hint"] = "pass query=... to filter and get input schemas"
     return clip(json.dumps(payload, ensure_ascii=False), ctx)
 
@@ -854,6 +921,33 @@ async def _attach_state_safe(
         await session.log(f"state snapshot skipped ({type(exc).__name__})")
 
 
+def note_progress(ctx: Context, session: Any, path: str | None = None) -> None:
+    """Keep ``session.final_message`` an accurate summary of saved work.
+
+    If a ``cancel`` frame arrives mid-task, taskbridge sends the last
+    ``session.final_message`` as ``done``; graders read that text, so it must
+    describe files that already exist rather than a stale earlier reply.
+    """
+    if path:
+        for index, existing in enumerate(ctx.written):
+            if existing == path:
+                ctx.written[index] = path
+                break
+        else:
+            ctx.written.append(path)
+    if not ctx.written:
+        return
+    shown = ctx.written[:12]
+    more = len(ctx.written) - len(shown)
+    files = ", ".join(shown) + (f" (+{more} more)" if more > 0 else "")
+    progress = (
+        f"{len(ctx.written)} file(s) written so far: {files}. "
+        f"Task reached turn {ctx.turn} before it stopped."
+    )
+    head = ctx.last_text.strip()
+    session.final_message = f"{head}\n\nProgress: {progress}" if head else f"Progress: {progress}"
+
+
 async def run_tool(session: Any, fn: dict[str, Any], ctx: Context) -> str:
     """Execute one model tool call in the task container."""
     name = fn["name"]
@@ -906,9 +1000,13 @@ async def run_tool(session: Any, fn: dict[str, Any], ctx: Context) -> str:
                     size=size,
                     turn=ctx.turn,
                 )
+            note_progress(ctx, session, path)
             return f"wrote {size} bytes to {path}"
         if name == "blackboard":
-            return clip(_blackboard_tool(ctx, args, session), ctx)
+            result = _blackboard_tool(ctx, args, session)
+            if str(args.get("action") or "").lower() == "deliverable":
+                note_progress(ctx, session, _norm_path(session, args.get("key")))
+            return clip(result, ctx)
         if name == "check_value":
             return _gate_tool(ctx, args)
         if name == "mcp_list":
@@ -1050,6 +1148,7 @@ async def _compact_now(
     ctx.turns_since_checkpoint = 0
     ctx.last_prompt_tokens = after
     ctx.state_tool_id = ""
+    note_progress(ctx, session)
     if ctx.blackboard_path and (
         FLAGS["ENABLE_BLACKBOARD"]
         or ctx.blackboard.params
@@ -1240,6 +1339,12 @@ async def _loop(
             )
         except TimeoutError:
             continue
+        except asyncio.CancelledError:
+            # A cancel frame or shutdown: taskbridge gives the handler ~2 s to
+            # return. The stream is already closed by LLMClient; hand back the
+            # freshest progress summary instead of an exception.
+            note_progress(ctx, session)
+            raise
         except openai.APIError as exc:
             if await recover(session, messages, exc, waits, WRAP_UP_SEC, ctx):
                 continue
@@ -1251,6 +1356,7 @@ async def _loop(
         text = head + (message.content or "")
         if text:
             session.final_message = text
+            ctx.last_text = text
         # Send the message back as the endpoint returned it: Gemini refuses a
         # tool call without its thought signature.
         turn = message.model_dump(exclude_none=True)

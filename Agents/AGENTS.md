@@ -102,3 +102,39 @@ uv run python eval/run.py ../my-ple-harness
 uv run python -m kit artifacts ../my-ple-harness
 ```
 Before final submission, confirm `submission.yaml` points to the chosen `google-cloud/<id>` model, remove any local `.env`, and commit code + unpacked `artifacts/` in a single commit.
+
+## 8. Coding Agent Orchestrator Loop
+
+When running an automated coding-agent loop against `task.md`, follow this exact control flow on every iteration:
+
+### 1. Boot & Orientation (Once per Session)
+1. Read `Agents/AGENTS.md`, `Agents/PLE.md`, `Agents/CONTEXT.md`, and `task.md` before editing any code.
+2. Inspect `git status` and `git log -n 5` to confirm the starting commit and a clean working tree.
+
+### 2. Per-Task Execution Loop
+For each unchecked task in `task.md`, **strictly one task at a time**:
+1. **Plan:** Identify the minimal files to touch and confirm the change does not violate any guardrail below.
+2. **Implement:** Make focused, surgical edits matching existing code style and module boundaries.
+3. **Test:** Add or update unit/e2e tests in `tests/` covering every acceptance criterion for the current task.
+4. **Verify:** Run the full local verification gate (below). Fix any lint, formatting, or test failure before moving on.
+5. **Checkpoint:** Check off the completed items in `task.md` before starting the next task. Do not bundle unrelated refactors.
+
+### 3. Hard Guardrails (Enforce Every Turn)
+* **Never edit `taskbridge.py`** (vendored verbatim from `google-research/ple`).
+* **Keep `build_system()` static.** Never inject blackboard, ledger, nogood, or watchdog state into the system prompt; mutable state belongs only in append-only `<harness_state>` tool-result blocks.
+* **Never log task content** (file contents, raw bash commands, or MCP argument bodies). Log metadata only.
+* **Never retry HTTP 400** (`BadRequestError`) in `core/llm.py`.
+* **Never add heavy/plotting deps** (`matplotlib`, `pandas`, etc.) to `pyproject.toml` or `requirements.txt`.
+* **Never commit `.env`, secrets, or hand-edited `artifacts/`.**
+
+### 4. Mandatory Verification Gate
+Every task must leave all of the following passing:
+```bash
+uvx ruff@0.17.6 check .
+uvx ruff@0.17.6 format --check .
+.venv312/bin/python -m compileall -q core harness.py serve.py tests
+.venv312/bin/python tests/smoke.py
+.venv312/bin/python tests/e2e_fake_model.py
+.venv312/bin/python tests/e2e_mcp.py
+.venv312/bin/python tests/e2e_safeguards.py
+.venv312/bin/python tests/e2e_checkpoint.py

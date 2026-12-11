@@ -26,7 +26,7 @@ evaluator's task container over the protocol bridge.
 | `taskbridge.py` | **Vendored verbatim** from `google-research/ple/sample_submissions/taskbridge.py` (Apache-2.0). Implements the WebSocket server, request/result correlation, cancellation, file transfer chunks, the local relay, and the MCP client. Keep it in sync with upstream; do not edit casually. |
 | `serve.py` | Thin entrypoint: `taskbridge.run(harness.solve)`. |
 | `harness.py` | Baseline loop (`bash`, `read_file`, `write_file`), static system prompt, append-only state snapshots, proactive checkpoints, watchdog wiring, finish gate, retries, wrap-up, usage reporting, and MCP meta-tools. |
-| `core/llm.py` | `LLMClient` over `openai.AsyncOpenAI`; reads `MODEL_*`/`OPENAI_*`, tenacity retries, token/cost accounting, Claude prompt-cache markers (with optional cacheable-prefix limit for temporary prompts). |
+| `core/llm.py` | `LLMClient` over `openai.AsyncOpenAI`; reads `MODEL_*`/`OPENAI_*`, tenacity retries, token/cost accounting, Claude prompt-cache markers (with optional cacheable-prefix limit for temporary prompts). Streams (`stream=True`, `stream_options={"include_usage": true}`) and reassembles text, tool-call deltas by `index`, finish reason, and usage; falls back to a non-streamed call if a proxy answers with `application/json`. A per-message-prefix sanitizer strips parameters a family rejects (Claude: `temperature`/`top_p`/`top_k`/`thinking.budget_tokens`, `max_tokens` defaulted to 32000; Gemini: `thinkingBudget`, `max_tokens` capped at 65536) and passes `reasoning_effort` only when `REASONING_EFFORT` is set. `BadRequestError` never retries. |
 | `core/blackboard.py` | Pydantic `Blackboard`: params, provenance, clashes, deliverables, and a file ledger (`status/revision/note/reads/writes/size/turn`). |
 | `core/atms.py` | Deterministic transitive dependency walk -> mark dependents `STALE`. |
 | `core/qualitative_gate.py` | `pint` unit/dimensional check + generous SI order-of-magnitude bounds. Zero model tokens. |
@@ -36,11 +36,13 @@ evaluator's task container over the protocol bridge.
 | `core/paths.py` | Task-scoped writable state paths under `HARNESS_STATE_DIR` or `$HOME`. |
 | `core/telemetry.py` | Writes `trace_metrics.json` with the AGENTS.md fields plus checkpoint/watchdog/gate counters. |
 | `playbooks/*.md` | Advisory checklists for mechanical, electrical, civil, structural, generic. Loaded into the static prompt when `ENABLE_CBR=1`. |
-| `tests/smoke.py` | Unit coverage for blackboard/ledger/ATMS, gate, nogoods, watchdog, compaction, cache markers, state saves, telemetry + real WebSocket handshake. |
+| `tests/smoke.py` | Unit coverage for blackboard/ledger/ATMS, gate, nogoods, watchdog, compaction, cache markers, state saves, telemetry + real WebSocket handshake, plus per-model payload sanitization, streaming reassembly, no-retry-on-400, cancellation cleanup, the `blackboard set` gate hook, large-catalog MCP namespace indexing, and `scripts/collect_metrics.py`. |
 | `tests/e2e_fake_model.py` | Fake model + evaluator: `write_file`, `done`, usage, telemetry. |
 | `tests/e2e_mcp.py` | Fake model + evaluator + MCP server: discovery and `tools/call`. |
 | `tests/e2e_safeguards.py` | Fake model/evaluator: ledger, state block, premature finish -> gate bounce -> write -> verified finish. |
 | `tests/e2e_checkpoint.py` | Fake model/evaluator: scheduled flush and compaction, then final answer from compacted history. |
+| `tests/fake_model_server.py` | Deterministic OpenAI-compatible stand-in model (streaming SSE + usage + scripted tool calls) served as a container for `kit check` when no sponsored proxy is available. Not an LLM: it cannot measure quality, cache, or cost. |
+| `scripts/collect_metrics.py` | Offline stdlib-only collector: scans kit/eval logs recursively for `TRACE_METRICS` lines, dedupes by `(task_id, run_id|file)`, writes summary JSON + flat CSV, prints a stdout summary. |
 
 ### Long-run safeguards
 
@@ -91,8 +93,12 @@ What each does now:
 - **ATMS**: when `blackboard set` replaces a key with a different `source_file`
   or `revision`, marks transitive dependents stale; `invalidate` does it
   explicitly.
-- **QUAL_GATE**: adds a `check_value` tool; failures increment
-  `qualitative_gate_catches`.
+- **QUAL_GATE**: adds a `check_value` tool, and — when `ENABLE_BLACKBOARD` is
+  also on — runs the same `pint` check inside `blackboard set` for any value that
+  parses as a quantity. Failures increment `qualitative_gate_catches`, return the
+  exact unit diagnostic in the tool result, and never write a nogood or trigger
+  an extra model call. `check_value` stays available with
+  `ENABLE_BLACKBOARD=0` for ablations.
 - **NOGOODS**: records repeated failing bash commands (hashed key, no raw
   command) and renders stored deterministic failures in the state snapshot.
 - **CBR**: loads `playbooks/<discipline>.md` into the static system prompt.
@@ -107,10 +113,13 @@ touch documents, spreadsheets, email, and CAD files.
 injecting the full tool catalog (which can exceed 500 KB):
 
 - `mcp_list(server?, query?, limit?)`: initializes that server once per task,
-  lists tools, and filters by a case-insensitive query. Without a query it
-  returns only names and short descriptions (default 5, max 10) plus a hint;
-  with a query it also returns each matching tool's `input_schema`. This keeps
-  discovery cheap for huge catalogs.
+  lists tools, and filters by a case-insensitive query. Without a query and with
+  more tools than `limit`, it returns the total count, a compact prefix/namespace
+  index (`cad_ (42), excel_ (35), email_ (18)` — grouped on the first segment
+  before `_`, `.`, `-`, or `/`), up to `limit` sample names with short
+  descriptions, and a hint to filter with `mcp_list(query="<prefix>")`. With a
+  query it also returns each matching tool's `input_schema`. This keeps a
+  300-tool / >500 KB catalog under 4 KB per queryless call.
 - `mcp_call(server?, tool, arguments)`: calls one tool. `arguments` is a JSON
   object string. The client, handshake, and `Mcp-Session-Id` are cached in
   `Context.mcp_clients` / `Context.mcp_ready` for the task.
@@ -120,9 +129,10 @@ model must name one. Failures are returned as tool-result text, not crashes.
 The system prompt tells the model that the app servers are the only way to
 access those file types and that it must not guess tool names or arguments.
 
-The fake e2e test proves the full path through `taskbridge.MCPClient` and the
-`http` protocol request. It has **not** been tested against a real task MCP
-server or a catalog with hundreds of tools yet.
+- The fake e2e test and the `kit check` MCP stage prove the full path through
+  `taskbridge.MCPClient` and the `http` protocol request. `tests/smoke.py` proves
+  the namespace index keeps a 300-tool (>500 KB) catalog queryless response under
+  4 KB. Neither exercises a real task app server.
 
 ## 4. Protocol facts you must not break
 
@@ -165,14 +175,22 @@ uv pip install --python .venv312/bin/python -r requirements.txt
 # taskbridge.py is excluded in pyproject.toml because it is vendored verbatim.
 uvx ruff@0.17.6 check .
 uvx ruff@0.17.6 format --check .
+
+# Roll up a dev-set run's per-task metrics into JSON + CSV.
+python scripts/collect_metrics.py ~/.cache/plebench/symbolic-blackboard \
+  --json-out metrics.json --csv-out metrics.csv
 ```
 
 Current results (2026-12-10, Linux + Docker, Python 3.12.10):
 
-- `ruff check` and `ruff format --check`: pass.
+- `ruff check` and `ruff format --check`: pass (30 files; `taskbridge.py` excluded).
+- `compileall` over `core harness.py serve.py tests scripts`: pass.
 - `smoke.py`: all checks passed, including ledger, watchdog/nogood integration,
-  finish gate, compaction, static prompt, cache-marker limit, safe saves, and
-  WebSocket handshake.
+  finish gate, compaction, static prompt, cache-marker limit, safe saves,
+  WebSocket handshake, Claude/Gemini sanitization, `max_tokens` capping,
+  `REASONING_EFFORT` passthrough, no-retry-on-HTTP-400, stream reassembly,
+  cancellation cleanup, the `blackboard set` gate hook, MCP namespace indexing,
+  and the metrics collector.
 - `e2e_fake_model.py`: 2 model calls; `write_file` round trip; `done`; 200 input
   / 40 output tokens.
 - `e2e_mcp.py`: 3 model calls; all four MCP methods exercised; `done` with the
@@ -183,6 +201,11 @@ Current results (2026-12-10, Linux + Docker, Python 3.12.10):
 - `e2e_checkpoint.py`: 8 calls; one checkpoint; trace `checkpoints=1`,
   `checkpoint_tokens_saved=335`, `finish_verified=true`. The fake prompts are
   tiny, so this exercises the turn trigger, not the 70k-token trigger.
+- Clean-room install: a fresh `uv venv --python 3.12` with only
+  `requirements.txt` installs and passes all five suites. `requirements.txt` is
+  now a fully pinned 20-package transitive closure for
+  `x86_64-unknown-linux-gnu` / CPython 3.12; no `ruff`, `pytest`, `matplotlib`,
+  `pandas`, `numpy`, or `scipy` leaked in.
 - `cache_read_tokens=0` locally; fake e2e runs cannot prove real cache or cost
   improvement.
 
@@ -197,13 +220,15 @@ uv run python -m kit artifacts ../harness
 `kit check --cancel-test` result on 2026-12-10 (Linux + Docker):
 
 - `submission.yaml`, `build`, `model`, `listen`, `smoke`, `mcp`, and `cancel`
-  pass. The bundle is 115 MiB. `cancel` sent `done` within 10 s.
-- Warnings only: the working tree had uncommitted doc edits, and `artifacts/`
-  does not exist yet. No stage failed.
-- **Model caveat:** this run used a deterministic local OpenAI-compatible
-  stand-in model, not Gemini. It proves the build, egress proxy, WebSocket,
-  tool loop, MCP client, and cancellation plumbing; it does **not** prove
-  sponsored-model compatibility, answer quality, prompt caching, or cost.
+  all pass. The bundle is 115 MiB. `mcp` finished in 5 model requests;
+  `cancel` sent `done` within 10 s.
+- Warnings only: the working tree had uncommitted edits, and `artifacts/` does
+  not exist yet. No stage failed.
+- **Model caveat:** this run used `tests/fake_model_server.py`, a deterministic
+  local OpenAI-compatible stand-in, not Gemini. It proves the build, egress
+  proxy, WebSocket, streaming reassembly, tool loop, MCP client, and
+  cancellation plumbing; it does **not** prove sponsored-model compatibility,
+  answer quality, prompt caching, or cost.
 - The stand-in ran in a container attached to `plebench-serve-egress` because
   this NixOS host's firewall blocks container-to-host loopback connections.
   A normal Linux host can instead use `MODEL_PROXY_URL=http://127.0.0.1:<port>/v1`.
@@ -282,8 +307,12 @@ a real sponsored-model proxy (and the gated dev-set dataset).
 - `submission.yaml` name is `symbolic-blackboard`; `model_api` is
   `google-cloud/gemini-3.8-flash`. Both are valid per `PLE.md`, but change the
   model before the final submission if another model performs better.
-- `requirements.txt` pins direct deps only: openai 3.26.1, websockets 15.0.1,
-  pydantic 2.14.4, pint 0.26.2, tenacity 9.2.1. The build resolves transitives.
+- `requirements.txt` is now the fully pinned transitive closure for
+  `x86_64-unknown-linux-gnu` / CPython 3.12 (20 packages: openai 3.26.1,
+  websockets 15.0.1, pydantic 2.14.4, pint 0.26.2, tenacity 9.2.1, httpx2
+  2.18.1, and their deps). Regenerate with
+  `uv pip compile pyproject.toml --python-version 3.12 --python-platform x86_64-unknown-linux-gnu -o requirements.txt`.
+  The build no longer resolves anything at install time.
 - `WRAP_UP_SEC = 240` means any task with under four minutes left goes straight
   to "answer now". The finish gate adds 120 s of headroom before that, so it is
   bypassed in the last six minutes. PLE tasks are six hours; the fake e2e tests
@@ -305,15 +334,18 @@ a real sponsored-model proxy (and the gated dev-set dataset).
 
 ## 9. Git and release state
 
-- Branch `prod`, HEAD `1e7c548` ("harden long-run safeguards and checkpoint
-  state"), up to date with `origin/prod`; the working tree is clean.
-- The hardening work (checkpoint compaction, file ledger, watchdog, finish gate,
-  safe state paths, expanded telemetry, and the new e2e tests) is committed in
-  `1e7c548`. Earlier notes saying it was uncommitted are stale.
+- Branch `prod`, HEAD `5a38372` ("document linux docker validation") was the base
+  for this work; `1e7c548` ("harden long-run safeguards and checkpoint state") is
+  the earlier hardening baseline named in `Agents/TASK.md`.
+- The pre-live-run hardening queue (`Agents/TASK.md`, Tasks 1–6) is committed and
+  tagged `v0.2.0`: streaming/sanitizer LLM client, `blackboard set` gate hook,
+  MCP namespace index, fully pinned `requirements.txt`, the offline metrics
+  collector, and a container-ready stand-in model.
 - Local annotated tag `v0.1.0` is still at the pre-hardening scaffold commit
-  `6f0e6f3` ("base build is done and memory optimize"); `origin` has the same
-  tag at that commit. Do not move `v0.1.0`; a new milestone tag should point at
-  `1e7c548` or later, after the remaining validation and only if the user asks.
+  `6f0e6f3` ("base build is done and memory optimize"); do not move it.
+  `v0.2.0` marks the hardening queue.
+- `artifacts/` is intentionally absent: it is generated by `eval/run.py` after
+  the dev-set run and must be committed together with the code.
 - `Agents/COMPLTED.MD` is the completion log (the filename is as provided).
   `Agents/COMPTETION.md` is the competition brief (also as provided).
   `Agents/PLE.md` is the newer build/check guide provided by the participant.
