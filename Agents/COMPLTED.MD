@@ -1,5 +1,43 @@
 # Completion log
 
+## 2026-12-11 — real local model end-to-end test
+
+**Status: DONE.**
+
+### What was completed
+
+- `tests/e2e_local_model.py` drives the real harness (`serve.py` + `harness.py`)
+  against a real LLM over Ollama's OpenAI-compatible endpoint. Its evaluator
+  actually executes `exec` commands in a sandbox with `/app` remapped, so a
+  model that shells out instead of calling `write_file` is graded honestly
+  rather than told "ok".
+- Verified with `lfm3:1.7b` (LFM3, 1.7B, Q4_K_M) on Ollama 0.40.21: the harness
+  finished in 7 model calls / 41.5 s, wrote `OPEN-1234` to the target file,
+  reported 5,518 input and 1,337 output tokens with `cache_read_tokens=4330`,
+  `finish_verified=true`, `failure_tag=ok`.
+- Gate re-run clean: ruff check + format over 31 files, `compileall`, and all
+  five existing suites.
+
+### Environment notes
+
+- The NixOS `ollama-cpu` package is 0.40.4, which is too old for `lfm3` (needs
+  >= 0.40.13). Ollama 0.40.21 was unpacked from the upstream `tar.zst` release
+  into the scratch dir and `patchelf`-ed onto the Nix loader and rpath,
+  including `lib/ollama/llama-server`, which is a stub that also needs patching
+  or the model fails to load with `exit status 127`. It runs as a second daemon
+  on port 11435 with its own `OLLAMA_MODELS`, leaving the system service on
+  11434 untouched.
+- `qwen2.5-coder:0.5b` cannot be used for this: it emits tool calls as plain
+  JSON text instead of native `tool_calls`.
+
+### Not run
+
+- The dev set. The `google/physical-engineerings-last-exam` dataset is
+  `gated: auto`; task files return HTTP 401 without an authenticated Hugging
+  Face token (its README is public, the tasks are not). `HF_TOKEN` was not
+  visible to this session's shells, so `eval/run.py` could not download tasks
+  and `artifacts/` is still absent.
+
 ## 2026-12-10 — pre-live-run hardening queue (Tasks 1–6)
 
 **Status: DONE.** Baseline `1e7c548`; work sits on top of `5a38372`, committed

@@ -42,6 +42,7 @@ evaluator's task container over the protocol bridge.
 | `tests/e2e_safeguards.py` | Fake model/evaluator: ledger, state block, premature finish -> gate bounce -> write -> verified finish. |
 | `tests/e2e_checkpoint.py` | Fake model/evaluator: scheduled flush and compaction, then final answer from compacted history. |
 | `tests/fake_model_server.py` | Deterministic OpenAI-compatible stand-in model (streaming SSE + usage + scripted tool calls) served as a container for `kit check` when no sponsored proxy is available. Not an LLM: it cannot measure quality, cache, or cost. |
+| `tests/e2e_local_model.py` | Drives the real harness against a real local LLM through Ollama's OpenAI-compatible endpoint, with a sandboxed evaluator that actually executes `exec` commands under `/app`. Proves streaming, tool-call reassembly and the finish path against genuine model output. |
 | `scripts/collect_metrics.py` | Offline stdlib-only collector: scans kit/eval logs recursively for `TRACE_METRICS` lines, dedupes by `(task_id, run_id|file)`, writes summary JSON + flat CSV, prints a stdout summary. |
 
 ### Long-run safeguards
@@ -179,6 +180,10 @@ uvx ruff@0.17.6 format --check .
 # Roll up a dev-set run's per-task metrics into JSON + CSV.
 python scripts/collect_metrics.py ~/.cache/plebench/symbolic-blackboard \
   --json-out metrics.json --csv-out metrics.csv
+
+# Drive the real harness against a real local LLM (Ollama, tool-capable model).
+OLLAMA_BASE_URL=http://127.0.0.1:11434/v1 OLLAMA_MODEL=lfm3:1.7b \
+  python tests/e2e_local_model.py
 ```
 
 Current results (2026-12-10, Linux + Docker, Python 3.12.10):
@@ -208,6 +213,14 @@ Current results (2026-12-10, Linux + Docker, Python 3.12.10):
   `pandas`, `numpy`, or `scipy` leaked in.
 - `cache_read_tokens=0` locally; fake e2e runs cannot prove real cache or cost
   improvement.
+- Real local model (`tests/e2e_local_model.py`, 2026-12-11): Ollama 0.40.21
+  serving `lfm3:1.7b` (Q4_K_M, 1.7B, declares `completion`/`tools`/`thinking`)
+  over its OpenAI-compatible endpoint. The harness completed a write-one-file
+  task in 7 calls / 41.5 s: 5,518 input and 1,337 output tokens,
+  `cache_read_tokens=4330`, `finish_verified=true`, correct file content,
+  `failure_tag=ok`. This proves streaming and tool-call reassembly against a
+  real model; a 1.7B model is far below leaderboard quality and cannot measure
+  PLE scores.
 
 Submission validation (from a clone of `google-research/ple`):
 
